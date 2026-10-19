@@ -4,13 +4,32 @@ from importlib.metadata import entry_points
 import pytest
 
 from market_data_collector import main as m
+from market_data_collector.instruments import InstrumentError
 from market_data_collector.orderbook import CrossedBookError, OrderBookGapError
-from market_data_collector.rest_client import SnapshotError
+from market_data_collector.rest_client import ExchangeInfoError, SnapshotError
 from market_data_collector.websocket_client import (
     QueueOverflowError,
     StreamClosedError,
     StreamStaleError,
 )
+
+FAKE_EXCHANGE_INFO = {
+    "symbols": [
+        {
+            "symbol": "BTCUSDT",
+            "filters": [
+                {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                {"filterType": "LOT_SIZE", "stepSize": "0.001"},
+            ],
+        }
+    ]
+}
+
+
+@pytest.fixture(autouse=True)
+def fake_exchange_info(monkeypatch):
+    """Keep every test in this file off the network."""
+    monkeypatch.setattr(m, "get_exchange_info", lambda: FAKE_EXCHANGE_INFO)
 
 
 def test_reader_failure_surface_as_stream_closed(monkeypatch):
@@ -232,3 +251,25 @@ def test_runs_until_error_when_no_event_limit(monkeypatch):
 def test_console_script_points_to_run():
     (entry_point,) = entry_points(group="console_scripts", name="market-data-collector")
     assert entry_point.load() is m.run
+
+
+@pytest.mark.parametrize("error", [ExchangeInfoError("down"), InstrumentError("off grid")])
+def test_instrument_errors_are_retried(monkeypatch, error):
+    script = iter([error, StopLoop("end of test")])
+
+    async def fake_bootstrap(symbol, speed, n_events, live):
+        raise next(script)
+
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(m, "bootstrap_and_consume", fake_bootstrap)
+    monkeypatch.setattr(m.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(m.random, "uniform", lambda a, b: 1.0)
+
+    with pytest.raises(StopLoop):
+        asyncio.run(m.main())
+
+    assert sleeps == [2]

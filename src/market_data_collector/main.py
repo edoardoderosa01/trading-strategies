@@ -9,12 +9,18 @@ from market_data_collector.config import (
     build_ws_url,
     setup_logging,
 )
+from market_data_collector.instruments import InstrumentError, parse_instrument
 from market_data_collector.orderbook import (
     CrossedBookError,
     OrderBook,
     OrderBookError,
 )
-from market_data_collector.rest_client import SnapshotError, get_snapshot
+from market_data_collector.rest_client import (
+    ExchangeInfoError,
+    SnapshotError,
+    get_exchange_info,
+    get_snapshot,
+)
 from market_data_collector.websocket_client import (
     StreamClosedError,
     StreamError,
@@ -85,6 +91,12 @@ async def bootstrap_and_consume(
     reader_task = asyncio.create_task(connect_to_websocket(build_ws_url(symbol, speed), queue))
 
     try:
+        exchange_info = await asyncio.to_thread(get_exchange_info)
+        instrument = parse_instrument(exchange_info, symbol)
+        logger.info(
+            f"Instrument {instrument.symbol}: "
+            f"tick_size={instrument.tick_size}, step_size={instrument.step_size}"
+        )
         msg = await next_message(queue, reader_task)
         _, _, first_event = msg
         snapshot = await fetch_aligned_snapshot(symbol, first_event["U"])
@@ -135,7 +147,13 @@ async def main(symbol: str = SYMBOL, speed: int = SPEED, n_events: int | None = 
         except CrossedBookError as e:
             logger.critical(f"{type(e).__name__}: {e}, logic error, stopping")
             raise
-        except (StreamError, SnapshotError, OrderBookError) as e:
+        except (
+            StreamError,
+            SnapshotError,
+            OrderBookError,
+            InstrumentError,
+            ExchangeInfoError,
+        ) as e:
             if live.is_set():
                 attempts = 0
             attempts += 1

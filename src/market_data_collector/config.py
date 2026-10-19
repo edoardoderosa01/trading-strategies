@@ -28,6 +28,8 @@ SPEED = 100  # in ms
 
 REST_URL = "https://fapi.binance.com/fapi/v1/depth"
 
+INFO_URL = "https://fapi.binance.com/fapi/v1/exchangeInfo"
+
 
 def build_ws_url(symbol: str = SYMBOL, speed: int = SPEED) -> str:
     return f"wss://fstream.binance.com/public/ws/{symbol.lower()}@depth@{speed}ms"

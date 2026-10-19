@@ -47,3 +47,27 @@ def test_request_has_timeout(monkeypatch):
     with pytest.raises(rc.SnapshotError):
         rc.get_snapshot("BTCUSDT", 1000)
     assert seen["timeout"] == rc.REST_TIMEOUT
+
+
+def test_exchange_info_network_error_is_translated(monkeypatch):
+    def fake_get(*args, **kwargs):
+        raise requests.ConnectionError("no network")
+
+    monkeypatch.setattr(rc.requests, "get", fake_get)
+
+    with pytest.raises(rc.ExchangeInfoError):
+        rc.get_exchange_info()
+
+
+def test_exchange_info_request_has_timeout(monkeypatch):
+    seen = {}
+
+    def fake_get(url, timeout=None):
+        seen["timeout"] = timeout
+        raise requests.Timeout("too slow")
+
+    monkeypatch.setattr(rc.requests, "get", fake_get)
+
+    with pytest.raises(rc.ExchangeInfoError):
+        rc.get_exchange_info()
+    assert seen["timeout"] == rc.REST_TIMEOUT
