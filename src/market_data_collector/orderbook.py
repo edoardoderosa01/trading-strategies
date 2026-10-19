@@ -1,3 +1,18 @@
+"""
+Local L2 order book for one symbol, kept in sync with Binance USDⓈ-M diff-depth events.
+
+Prices are integer ticks and quantities integer steps. Each side is a SortedDict: a hash
+map (price -> qty) plus a sorted list of prices, so the best price is read without scanning.
+
+Complexity, L = levels on one side (~1000 after a snapshot, can grow with diffs):
+- quantity change on an existing level: O(1); new or deleted level: O(log L) amortised
+- best_bid / best_ask / is_crossed: O(1)
+- top_n(n): O(log L + n)
+- load_snapshot: O(L log L); memory: O(L)
+"""
+
+from sortedcontainers import SortedDict
+
 from market_data_collector.events import BookSnapshot, DepthUpdate, Level
 
 
@@ -6,34 +21,43 @@ class OrderBookError(Exception):
 
 
 class OrderBookGapError(OrderBookError):
-    """Raised when a gap is detected in the order book updates"""
+    """Raised when a gap is detected in the order book updates: the book must be rebuilt"""
 
 
 class CrossedBookError(OrderBookError):
-    """Raised when the order book becomes crossed"""
+    """Raised when best bid >= best ask: a bug in our code, never a market state"""
 
 
 class OrderBook:
+    """
+    Sync rules (Binance USDⓈ-M "local order book", spec section 4.1):
+    - after a snapshot, drop events with u < lastUpdateId;
+    - the first applied event must satisfy U <= lastUpdateId <= u;
+    - every later event must satisfy pu == previous u, otherwise there is a gap.
+    Quantities are absolute (not increments); quantity 0 deletes the level.
+    """
+
     def __init__(self) -> None:
-        self.bids: dict[int, int] = {}  # price_ticks -> qty_steps
-        self.asks: dict[int, int] = {}
+        self.bids: SortedDict = SortedDict()  # price_ticks -> qty_steps, best = highest
+        self.asks: SortedDict = SortedDict()  # price_ticks -> qty_steps, best = lowest
         self.last_update_id: int | None = None
-        self.synced = False
+        self.synced = False  # True once an event has been aligned with the snapshot
 
     def load_snapshot(self, snapshot: BookSnapshot) -> None:
         """
-        Load and substitute the order book snapshot from the REST API.
+        Replace the whole book with a REST snapshot. The next event must align again.
         """
         # Zero-quantity levels mean "no level", so they are never stored.
-        self.bids = {price: qty for price, qty in snapshot.bids if qty > 0}
-        self.asks = {price: qty for price, qty in snapshot.asks if qty > 0}
+        self.bids = SortedDict((price, qty) for price, qty in snapshot.bids if qty > 0)
+        self.asks = SortedDict((price, qty) for price, qty in snapshot.asks if qty > 0)
         self.last_update_id = snapshot.last_update_id
         self.synced = False
 
     @staticmethod
-    def _update_side(side: dict[int, int], levels: tuple[Level, ...]) -> None:
+    def _update_side(side: SortedDict, levels: tuple[Level, ...]) -> None:
         """
         Apply absolute level quantities to one side; quantity 0 deletes the level.
+        Deleting a level we do not hold is normal (it may have been outside our depth).
         """
         for price, qty in levels:
             if qty == 0:
@@ -43,9 +67,10 @@ class OrderBook:
 
     def apply_update(self, event: DepthUpdate) -> bool:
         """
-        Apply one USDⓈ-M futures diff-depth event (Binance local order book rules).
+        Apply one diff-depth event.
         Return False if the event is older than the snapshot (ignored).
-        Raise OrderBookGapError if the event does not continue the book.
+        Raise OrderBookGapError if the event does not continue the book; the book is
+        then unchanged, and the caller must resync from a new snapshot.
         """
         if not self.synced:
             if event.final_update_id < self.last_update_id:
@@ -64,3 +89,32 @@ class OrderBook:
         self.last_update_id = event.final_update_id
         self.synced = True
         return True
+
+    def best_bid(self) -> Level | None:
+        """Highest bid as (price_ticks, qty_steps), or None if the side is empty. O(1)."""
+        return self.bids.peekitem(-1) if self.bids else None
+
+    def best_ask(self) -> Level | None:
+        """Lowest ask as (price_ticks, qty_steps), or None if the side is empty. O(1)."""
+        return self.asks.peekitem(0) if self.asks else None
+
+    def top_n(self, n: int) -> tuple[list[Level], list[Level]]:
+        """
+        Best n levels per side, best first: (bids by descending price, asks by ascending price).
+        O(log L + n).
+        """
+        if n <= 0:
+            return [], []  # guard: items()[-0:] would return the whole side
+        bids = list(reversed(self.bids.items()[-n:]))
+        asks = list(self.asks.items()[:n])
+        return bids, asks
+
+    def is_crossed(self) -> bool:
+        """
+        True if best bid >= best ask. One venue's matching engine never leaves resting bids
+        at or above the best ask (it would trade them), so this means our book is wrong.
+        Locked (equal) counts as crossed for the same reason. O(1).
+        """
+        if not self.bids or not self.asks:
+            return False
+        return self.bids.peekitem(-1)[0] >= self.asks.peekitem(0)[0]

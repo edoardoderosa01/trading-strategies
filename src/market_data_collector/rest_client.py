@@ -1,3 +1,9 @@
+"""
+Blocking REST calls to Binance USDⓈ-M (requests). Callers in async code must wrap them in
+asyncio.to_thread so the event loop keeps running; REST_TIMEOUT bounds them, because a
+thread cannot be cancelled. Returns raw JSON: parsing lives in binance.py.
+"""
+
 import requests
 
 from market_data_collector.config import INFO_URL, REST_URL
@@ -15,7 +21,7 @@ class ExchangeInfoError(Exception):
 
 def get_snapshot(symbol: str, limit: int) -> dict:
     """
-    Fetch the order book snapshot from the REST API.
+    Fetch the order book snapshot (GET /fapi/v1/depth; weight 20 at limit=1000).
     """
     params = {"symbol": symbol, "limit": limit}
     url = REST_URL

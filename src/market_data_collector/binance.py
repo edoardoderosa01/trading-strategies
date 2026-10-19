@@ -1,21 +1,45 @@
 """
-Translate Binance USDⓈ-M futures messages into the internal event types.
-This is the only module that knows Binance's field names (e, s, U, u, pu, b, a, ...).
+Translate Binance USDⓈ-M futures messages into the internal types.
+
+This is the only module that knows Binance's formats: exchangeInfo filters, the REST depth
+snapshot, and diff-depth field names (e, s, U, u, pu, b, a, ...). Formats verified against
+the official docs and live endpoints on 2026-10-13/16 (spec section 4.1); re-verify before
+changing them.
 """
 
+from decimal import Decimal
 from typing import Any
 
 from market_data_collector.events import BookSnapshot, DepthUpdate, Level
-from market_data_collector.instruments import Instrument
+from market_data_collector.instruments import Instrument, InstrumentError
 
 
 class MessageParseError(Exception):
     """Binance sent a message with an unexpected shape or content"""
 
 
+def parse_instrument(exchange_info: dict[str, Any], symbol: str) -> Instrument:
+    """
+    Build an Instrument from a /fapi/v1/exchangeInfo response (all symbols, ~1 MB).
+    Uses PRICE_FILTER.tickSize and LOT_SIZE.stepSize; pricePrecision is a display field
+    and does not match the price grid (BTCUSDT: precision 2, tick 0.10). O(symbols).
+    """
+    info = next((s for s in exchange_info["symbols"] if s["symbol"] == symbol), None)
+    if info is None:
+        raise InstrumentError(f"symbol {symbol} not found in exchangeInfo")
+    # Filters are a list of dicts; index them by type because the order is not guaranteed.
+    filters = {f["filterType"]: f for f in info["filters"]}
+    try:
+        tick_size = Decimal(filters["PRICE_FILTER"]["tickSize"])
+        step_size = Decimal(filters["LOT_SIZE"]["stepSize"])
+    except KeyError as e:
+        raise InstrumentError(f"{symbol}: missing filter field {e}") from e
+    return Instrument(symbol, tick_size, step_size)
+
+
 def _levels(raw_levels: list[list[str]], instrument: Instrument) -> tuple[Level, ...]:
     """
-    Convert [[price_str, qty_str], ...] into ((price_ticks, qty_steps), ...).
+    Convert [[price_str, qty_str], ...] into ((price_ticks, qty_steps), ...). O(k) levels.
     """
     return tuple(
         (instrument.to_ticks(price), instrument.to_steps(qty)) for price, qty in raw_levels
@@ -26,12 +50,14 @@ def parse_depth_update(
     raw: dict[str, Any], instrument: Instrument, recv_ts_ns: int, recv_mono_ns: int
 ) -> DepthUpdate:
     """
-    Parse one diff-depth stream message.
+    Parse one diff-depth stream message. The receive timestamps are passed in, stamped by
+    the reader at arrival, so queueing delay does not leak into them.
     Raise MessageParseError on an unexpected shape, InstrumentError on off-grid values.
     """
     try:
         if raw["e"] != "depthUpdate":
             raise MessageParseError(f"expected a depthUpdate event, got e={raw['e']!r}")
+        # A foreign symbol would silently corrupt the book: fail loudly instead.
         if raw["s"] != instrument.symbol:
             raise MessageParseError(f"expected symbol {instrument.symbol}, got s={raw['s']!r}")
         return DepthUpdate(
@@ -46,6 +72,8 @@ def parse_depth_update(
             bids=_levels(raw["b"], instrument),
             asks=_levels(raw["a"], instrument),
         )
+    # KeyError: missing field; TypeError: wrong type (e.g. a=None); ValueError: bad level size.
+    # InstrumentError is deliberately not caught: it means "grid changed", handled upstream.
     except (KeyError, TypeError, ValueError) as e:
         raise MessageParseError(f"malformed depthUpdate: {e!r}") from e
 

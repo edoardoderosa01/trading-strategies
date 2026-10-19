@@ -130,3 +130,46 @@ def test_load_snapshot_replaces_previous_state():
     )
     assert book.bids == {200: 2}
     assert book.last_update_id == 200
+
+
+# --- top of book ---
+
+
+def test_best_prices_are_highest_bid_and_lowest_ask():
+    book = make_book(bids=[(98, 1), (100, 2), (99, 3)], asks=[(103, 4), (101, 5), (102, 6)])
+    assert book.best_bid() == (100, 2)
+    assert book.best_ask() == (101, 5)
+
+
+def test_best_prices_empty_side_is_none():
+    book = make_book(bids=[(100, 1)])
+    assert book.best_ask() is None
+
+
+def test_best_bid_follows_deletion_of_top_level():
+    book = make_book(bids=[(100, 1), (99, 1)], last_update_id=100)
+    book.apply_update(event(100, 101, bids=[(100, 0)]))
+    assert book.best_bid() == (99, 1)
+
+
+def test_top_n_is_ordered_best_first():
+    book = make_book(bids=[(98, 1), (100, 2), (99, 3)], asks=[(103, 4), (101, 5), (102, 6)])
+    assert book.top_n(2) == ([(100, 2), (99, 3)], [(101, 5), (102, 6)])
+
+
+def test_top_n_larger_than_book_and_zero():
+    book = make_book(bids=[(100, 1)], asks=[(101, 1)])
+    assert book.top_n(5) == ([(100, 1)], [(101, 1)])
+    assert book.top_n(0) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("bid", "ask", "crossed"),
+    [(100, 101, False), (101, 101, True), (102, 101, True)],  # normal, locked, crossed
+)
+def test_is_crossed(bid, ask, crossed):
+    assert make_book(bids=[(bid, 1)], asks=[(ask, 1)]).is_crossed() is crossed
+
+
+def test_one_sided_book_is_not_crossed():
+    assert make_book(bids=[(100, 1)]).is_crossed() is False

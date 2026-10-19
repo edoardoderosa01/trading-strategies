@@ -2,11 +2,25 @@ from decimal import Decimal
 
 import pytest
 
-from market_data_collector.binance import MessageParseError, parse_depth_update, parse_snapshot
+from market_data_collector.binance import (
+    MessageParseError,
+    parse_depth_update,
+    parse_instrument,
+    parse_snapshot,
+)
 from market_data_collector.events import BookSnapshot, DepthUpdate
 from market_data_collector.instruments import Instrument, InstrumentError
 
 BTC = Instrument("BTCUSDT", Decimal("0.10"), Decimal("0.001"))
+
+
+def symbol_info(symbol="BTCUSDT", filters=None):
+    if filters is None:
+        filters = [
+            {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+            {"filterType": "LOT_SIZE", "stepSize": "0.001"},
+        ]
+    return {"symbol": symbol, "filters": filters}
 
 
 def raw_update(**overrides):
@@ -101,3 +115,32 @@ def test_snapshot_is_translated_exactly():
 def test_snapshot_missing_field_raises_parse_error():
     with pytest.raises(MessageParseError):
         parse_snapshot({"bids": [], "asks": []}, BTC, recv_ts_ns=0)
+
+
+# --- exchangeInfo ---
+
+
+def test_parse_picks_symbol_and_filters():
+    info = {"symbols": [symbol_info("ETHUSDT"), symbol_info("BTCUSDT")]}
+    assert parse_instrument(info, "BTCUSDT") == BTC
+
+
+def test_parse_ignores_filter_order():
+    filters = [
+        {"filterType": "LOT_SIZE", "stepSize": "0.001"},
+        {"filterType": "MAX_NUM_ORDERS", "limit": 200},
+        {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+    ]
+    info = {"symbols": [symbol_info(filters=filters)]}
+    assert parse_instrument(info, "BTCUSDT") == BTC
+
+
+def test_parse_missing_symbol_raises():
+    with pytest.raises(InstrumentError, match="not found"):
+        parse_instrument({"symbols": [symbol_info("ETHUSDT")]}, "BTCUSDT")
+
+
+def test_parse_missing_lot_size_raises():
+    filters = [{"filterType": "PRICE_FILTER", "tickSize": "0.10"}]
+    with pytest.raises(InstrumentError):
+        parse_instrument({"symbols": [symbol_info(filters=filters)]}, "BTCUSDT")

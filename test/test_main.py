@@ -1,11 +1,13 @@
 import asyncio
+from decimal import Decimal
 from importlib.metadata import entry_points
 
 import pytest
 
 from market_data_collector import main as m
-from market_data_collector.instruments import InstrumentError
-from market_data_collector.orderbook import CrossedBookError, OrderBookGapError
+from market_data_collector.events import BookSnapshot, DepthUpdate
+from market_data_collector.instruments import Instrument, InstrumentError
+from market_data_collector.orderbook import CrossedBookError, OrderBook, OrderBookGapError
 from market_data_collector.rest_client import ExchangeInfoError, SnapshotError
 from market_data_collector.websocket_client import (
     QueueOverflowError,
@@ -288,3 +290,35 @@ def test_instrument_errors_are_retried(monkeypatch, error):
         asyncio.run(m.main())
 
     assert sleeps == [2]
+
+
+def test_dead_reader_is_detected_without_waiting_for_timeout(monkeypatch):
+    async def failed_reader(url, queue):
+        raise ValueError("Socket died")
+
+    monkeypatch.setattr(m, "connect_to_websocket", failed_reader)
+    monkeypatch.setattr(m, "QUEUE_TIMEOUT", 30)
+
+    async def run_with_deadline():
+        # Must fail well before QUEUE_TIMEOUT: waiting on the queue alone would take 30 s.
+        await asyncio.wait_for(m.bootstrap_and_consume(), timeout=2)
+
+    with pytest.raises(StreamClosedError):
+        asyncio.run(run_with_deadline())
+
+
+def test_heartbeat_line_shows_top_of_book_in_exchange_units():
+    btc = Instrument("BTCUSDT", Decimal("0.10"), Decimal("0.001"))
+    book = OrderBook()
+    book.load_snapshot(
+        BookSnapshot("BTCUSDT", 10, 0, bids=((812801, 8822),), asks=((812803, 1500),))
+    )
+    event = DepthUpdate("BTCUSDT", 9, 11, 8, 1_000, 1_000, 1_250_000_000, 0, (), ())
+
+    line = m.heartbeat_line(book, btc, event, processed=42)
+
+    assert "42 events" in line
+    assert "bid 81280.10 x 8.822" in line
+    assert "ask 81280.30 x 1.500" in line
+    assert "spread 2 ticks" in line
+    assert "recv-exch 250 ms" in line
