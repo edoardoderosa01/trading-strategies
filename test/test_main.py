@@ -131,9 +131,24 @@ def make_reader(events):
     return fake_reader
 
 
+def raw_event(first_id, final_id, prev_final_id, bids=(), asks=()):
+    """A valid Binance depthUpdate message, as the reader would enqueue it."""
+    return {
+        "e": "depthUpdate",
+        "E": 0,
+        "T": 0,
+        "s": "BTCUSDT",
+        "U": first_id,
+        "u": final_id,
+        "pu": prev_final_id,
+        "b": [list(level) for level in bids],
+        "a": [list(level) for level in asks],
+    }
+
+
 def test_crossed_book_raises(monkeypatch):
     snapshot = {"bids": [["101", "1"]], "asks": [["100", "1"]], "lastUpdateId": 10}
-    events = [{"U": 9, "u": 11, "pu": 8, "b": [], "a": []}]
+    events = [raw_event(9, 11, 8)]
 
     monkeypatch.setattr(m, "connect_to_websocket", make_reader(events))
     monkeypatch.setattr(m, "get_snapshot", lambda symbol, limit: snapshot)
@@ -145,8 +160,8 @@ def test_crossed_book_raises(monkeypatch):
 def test_old_events_skipped_and_book_goes_live(monkeypatch):
     snapshot = {"bids": [["99", "1"]], "asks": [["100", "1"]], "lastUpdateId": 10}
     events = [
-        {"U": 5, "u": 9, "pu": 4, "b": [["98", "1"]], "a": []},
-        {"U": 9, "u": 11, "pu": 9, "b": [], "a": []},
+        raw_event(5, 9, 4, bids=[["98", "1"]]),
+        raw_event(9, 11, 9),
     ]
     live = asyncio.Event()
 
@@ -160,7 +175,7 @@ def test_old_events_skipped_and_book_goes_live(monkeypatch):
 
 def test_empty_side_does_not_crash_cross_check(monkeypatch):
     snapshot = {"bids": [["99", "1"]], "asks": [], "lastUpdateId": 10}
-    events = [{"U": 9, "u": 11, "pu": 8, "b": [], "a": []}]
+    events = [raw_event(9, 11, 8)]
 
     monkeypatch.setattr(m, "connect_to_websocket", make_reader(events))
     monkeypatch.setattr(m, "get_snapshot", lambda symbol, limit: snapshot)
@@ -197,7 +212,7 @@ def test_old_snapshot_is_refetched_without_reconnecting(monkeypatch):
         calls.append(symbol)
         return snapshots.pop(0)
 
-    events = [{"U": 9, "u": 11, "pu": 8, "b": [], "a": []}]
+    events = [raw_event(9, 11, 8)]
     live = asyncio.Event()
 
     monkeypatch.setattr(m, "connect_to_websocket", make_reader(events))
@@ -217,7 +232,7 @@ def test_snapshot_never_aligned_raises_snapshot_error(monkeypatch):
         calls.append(symbol)
         return {"bids": [], "asks": [], "lastUpdateId": 5}
 
-    events = [{"U": 9, "u": 11, "pu": 8, "b": [], "a": []}]
+    events = [raw_event(9, 11, 8)]
 
     monkeypatch.setattr(m, "connect_to_websocket", make_reader(events))
     monkeypatch.setattr(m, "get_snapshot", always_old_snapshot)
@@ -232,9 +247,9 @@ def test_snapshot_never_aligned_raises_snapshot_error(monkeypatch):
 def test_runs_until_error_when_no_event_limit(monkeypatch):
     snapshot = {"bids": [["99", "1"]], "asks": [["100", "1"]], "lastUpdateId": 10}
     events = [
-        {"U": 9, "u": 11, "pu": 8, "b": [], "a": []},
-        {"U": 12, "u": 13, "pu": 11, "b": [], "a": []},
-        {"U": 14, "u": 15, "pu": 13, "b": [], "a": []},
+        raw_event(9, 11, 8),
+        raw_event(12, 13, 11),
+        raw_event(14, 15, 13),
     ]
     live = asyncio.Event()
 

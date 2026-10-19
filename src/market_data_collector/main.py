@@ -1,7 +1,9 @@
 import asyncio
 import logging
 import random
+import time
 
+from market_data_collector.binance import MessageParseError, parse_depth_update, parse_snapshot
 from market_data_collector.config import (
     LIMIT,
     SPEED,
@@ -9,7 +11,8 @@ from market_data_collector.config import (
     build_ws_url,
     setup_logging,
 )
-from market_data_collector.instruments import InstrumentError, parse_instrument
+from market_data_collector.events import BookSnapshot, DepthUpdate
+from market_data_collector.instruments import Instrument, InstrumentError, parse_instrument
 from market_data_collector.orderbook import (
     CrossedBookError,
     OrderBook,
@@ -57,17 +60,28 @@ async def next_message(queue: asyncio.Queue, reader_task: asyncio.Task) -> tuple
     raise StreamStaleError(f"No data received for {QUEUE_TIMEOUT} seconds, stream is stale")
 
 
-async def fetch_aligned_snapshot(symbol: str, first_update_id: int) -> dict:
+async def next_event(
+    queue: asyncio.Queue, reader_task: asyncio.Task, instrument: Instrument
+) -> DepthUpdate:
+    """
+    Return the next buffered message, translated into a DepthUpdate.
+    """
+    recv_ts_ns, recv_mono_ns, raw = await next_message(queue, reader_task)
+    return parse_depth_update(raw, instrument, recv_ts_ns, recv_mono_ns)
+
+
+async def fetch_aligned_snapshot(instrument: Instrument, first_update_id: int) -> BookSnapshot:
     """
     Fetch a REST snapshot that is not older than the first buffered event.
     Only the snapshot is re-fetched; the WebSocket keeps buffering meanwhile.
     """
     for attempt in range(1, SNAPSHOT_MAX_TRIES + 1):
-        snapshot = await asyncio.to_thread(get_snapshot, symbol, LIMIT)
-        if snapshot["lastUpdateId"] >= first_update_id:
+        raw = await asyncio.to_thread(get_snapshot, instrument.symbol, LIMIT)
+        snapshot = parse_snapshot(raw, instrument, recv_ts_ns=time.time_ns())
+        if snapshot.last_update_id >= first_update_id:
             return snapshot
         logger.info(
-            f"Snapshot {snapshot['lastUpdateId']} older than first event "
+            f"Snapshot {snapshot.last_update_id} older than first event "
             f"U={first_update_id}, re-fetching ({attempt}/{SNAPSHOT_MAX_TRIES})"
         )
         await asyncio.sleep(SNAPSHOT_RETRY_DELAY)
@@ -97,17 +111,15 @@ async def bootstrap_and_consume(
             f"Instrument {instrument.symbol}: "
             f"tick_size={instrument.tick_size}, step_size={instrument.step_size}"
         )
-        msg = await next_message(queue, reader_task)
-        _, _, first_event = msg
-        snapshot = await fetch_aligned_snapshot(symbol, first_event["U"])
-        logger.info(f"Snapshot fetched, lastUpdateId={snapshot['lastUpdateId']}")
+        event = await next_event(queue, reader_task, instrument)
+        snapshot = await fetch_aligned_snapshot(instrument, event.first_update_id)
+        logger.info(f"Snapshot fetched, lastUpdateId={snapshot.last_update_id}")
 
         book = OrderBook()
         book.load_snapshot(snapshot)
         processed = 0
 
         while True:
-            _recv_ts_ns, _recv_mono_ns, event = msg
             if book.apply_update(event):
                 if (
                     book.bids
@@ -124,7 +136,7 @@ async def bootstrap_and_consume(
                 processed += 1
                 if n_events is not None and processed >= n_events:
                     return
-            msg = await next_message(queue, reader_task)
+            event = await next_event(queue, reader_task, instrument)
     finally:
         reader_task.cancel()
         try:
@@ -153,6 +165,7 @@ async def main(symbol: str = SYMBOL, speed: int = SPEED, n_events: int | None = 
             OrderBookError,
             InstrumentError,
             ExchangeInfoError,
+            MessageParseError,
         ) as e:
             if live.is_set():
                 attempts = 0

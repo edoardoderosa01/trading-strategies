@@ -1,4 +1,4 @@
-from decimal import Decimal
+from market_data_collector.events import BookSnapshot, DepthUpdate, Level
 
 
 class OrderBookError(Exception):
@@ -14,52 +14,53 @@ class CrossedBookError(OrderBookError):
 
 
 class OrderBook:
-    def __init__(self):
-        self.bids = {}
-        self.asks = {}
-        self.last_update_id = None
+    def __init__(self) -> None:
+        self.bids: dict[int, int] = {}  # price_ticks -> qty_steps
+        self.asks: dict[int, int] = {}
+        self.last_update_id: int | None = None
         self.synced = False
 
-    def load_snapshot(self, snapshot):
+    def load_snapshot(self, snapshot: BookSnapshot) -> None:
         """
         Load and substitute the order book snapshot from the REST API.
         """
-        self.bids = {Decimal(price): Decimal(quantity) for price, quantity in snapshot["bids"]}
-        self.asks = {Decimal(price): Decimal(quantity) for price, quantity in snapshot["asks"]}
-        self.last_update_id = snapshot["lastUpdateId"]
+        # Zero-quantity levels mean "no level", so they are never stored.
+        self.bids = {price: qty for price, qty in snapshot.bids if qty > 0}
+        self.asks = {price: qty for price, qty in snapshot.asks if qty > 0}
+        self.last_update_id = snapshot.last_update_id
         self.synced = False
 
     @staticmethod
-    def _update_side(side, price, qty):
+    def _update_side(side: dict[int, int], levels: tuple[Level, ...]) -> None:
         """
-        Update a single level of one side of the order book.
+        Apply absolute level quantities to one side; quantity 0 deletes the level.
         """
-        price, qty = Decimal(price), Decimal(qty)
-        if qty == 0:
-            side.pop(price, None)
-        else:
-            side[price] = qty
+        for price, qty in levels:
+            if qty == 0:
+                side.pop(price, None)
+            else:
+                side[price] = qty
 
-    def apply_update(self, event) -> bool:
+    def apply_update(self, event: DepthUpdate) -> bool:
         """
         Apply one USDⓈ-M futures diff-depth event (Binance local order book rules).
         Return False if the event is older than the snapshot (ignored).
         Raise OrderBookGapError if the event does not continue the book.
         """
         if not self.synced:
-            if event["u"] < self.last_update_id:
+            if event.final_update_id < self.last_update_id:
                 return False
-            if not (event["U"] <= self.last_update_id <= event["u"]):
+            if not (event.first_update_id <= self.last_update_id <= event.final_update_id):
                 raise OrderBookGapError(
-                    f"first event U={event['U']} u={event['u']} "
+                    f"first event U={event.first_update_id} u={event.final_update_id} "
                     f"does not cover snapshot {self.last_update_id}"
                 )
-        elif event["pu"] != self.last_update_id:
-            raise OrderBookGapError(f"expected pu={self.last_update_id}, got pu={event['pu']}")
-        for price, qty in event["b"]:
-            self._update_side(self.bids, price, qty)
-        for price, qty in event["a"]:
-            self._update_side(self.asks, price, qty)
-        self.last_update_id = event["u"]
+        elif event.prev_final_update_id != self.last_update_id:
+            raise OrderBookGapError(
+                f"expected pu={self.last_update_id}, got pu={event.prev_final_update_id}"
+            )
+        self._update_side(self.bids, event.bids)
+        self._update_side(self.asks, event.asks)
+        self.last_update_id = event.final_update_id
         self.synced = True
         return True
