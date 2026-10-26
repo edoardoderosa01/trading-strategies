@@ -66,7 +66,7 @@ Sink = Recorder | NullRecorder
 
 def backoff_delay(failures: int) -> float:
     """Exponential backoff, capped, with x0.5-1.5 jitter so clients don't retry in lockstep."""
-    return min(2**failures, MAX_BACKOFF) * random.uniform(0.5, 1.5)
+    return float(min(2**failures, MAX_BACKOFF)) * random.uniform(0.5, 1.5)
 
 
 def handle(record: Record, core: VenueCore, recorder: Sink) -> list[Request]:

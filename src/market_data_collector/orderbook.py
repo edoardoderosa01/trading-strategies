@@ -129,7 +129,9 @@ class OrderBook:
         """
         if not self.bids or not self.asks:
             return False
-        return self.bids.peekitem(-1)[0] >= self.asks.peekitem(0)[0]
+        best_bid: int = self.bids.peekitem(-1)[0]
+        best_ask: int = self.asks.peekitem(0)[0]
+        return best_bid >= best_ask
 
     def checkpoint(self, symbol: str, recv_ts_ns: int, recv_mono_ns: int | None) -> BookSnapshot:
         """The whole book restated as a snapshot at its current update id. O(L)."""

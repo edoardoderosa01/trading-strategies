@@ -80,22 +80,22 @@ class BinanceCore:
         if kind == "ws":
             return self._on_ws(record)
         if kind == "start":
-            for sym in self._symbols.values():
-                self._status(sym, recv_ts_ns, "down", "start")
+            for each in self._symbols.values():
+                self._status(each, recv_ts_ns, "down", "start")
             return []
         if kind == "disconnect":
             reason = f"disconnect: {record['data']}"
-            for sym in self._symbols.values():
-                if sym.phase != "down":
-                    self._down(sym, recv_ts_ns, reason, count_failure=False)
+            for each in self._symbols.values():
+                if each.phase != "down":
+                    self._down(each, recv_ts_ns, reason, count_failure=False)
             return []
         if kind == "connect":
             requests = []
-            for sym in self._symbols.values():
-                if sym.phase != "down":
-                    self._down(sym, recv_ts_ns, "connect", count_failure=False)
-                self._new_epoch(sym)
-                requests.append(Request("instrument", sym.name, sym.epoch))
+            for each in self._symbols.values():
+                if each.phase != "down":
+                    self._down(each, recv_ts_ns, "connect", count_failure=False)
+                self._new_epoch(each)
+                requests.append(Request("instrument", each.name, each.epoch))
             return requests
 
         sym = self._symbols.get(record.get("symbol", ""))

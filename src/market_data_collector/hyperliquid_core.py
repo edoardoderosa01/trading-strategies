@@ -99,13 +99,13 @@ class HyperliquidCore:
                 requests.append(Request("instrument", coin.name, coin.epoch))
             return requests
         if kind == "instrument":
-            coin = self._coins.get(record.get("symbol", ""))
-            if coin is None or record.get("epoch") != coin.epoch:
+            target = self._coins.get(record.get("symbol", ""))
+            if target is None or record.get("epoch") != target.epoch:
                 return []
             try:
-                coin.instrument = parse_instrument(decode_json(record["data"]), coin.name)
+                target.instrument = parse_instrument(decode_json(record["data"]), target.name)
             except SYMBOL_ERRORS as e:
-                return [self._down(coin, recv_ts_ns, f"{type(e).__name__}: {e}")]
+                return [self._down(target, recv_ts_ns, f"{type(e).__name__}: {e}")]
             return []
         raise ValueError(f"unknown record kind {kind!r}")
 

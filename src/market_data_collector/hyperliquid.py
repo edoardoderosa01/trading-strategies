@@ -79,7 +79,7 @@ def unwrap(payload: dict[str, Any], conn: str) -> tuple[str, str | None, Any]:
     Raise MessageParseError on anything else.
     """
     channel = payload.get("channel")
-    data = payload.get("data")
+    data: Any = payload.get("data")
     if channel in ("subscriptionResponse", "pong"):
         return "control", None, data
     try:

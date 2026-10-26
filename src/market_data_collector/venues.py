@@ -48,9 +48,9 @@ class VenueAdapter(Protocol):
 class BinanceAdapter:
     """Binance USDⓈ-M futures: combined streams on /public and /market, REST depth snapshots."""
 
-    name = "binance_usdm"
-    default_symbols = ("BTCUSDT", "ETHUSDT")
-    stream_kinds = tuple(binance.STREAMS)
+    name: str = "binance_usdm"
+    default_symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT")
+    stream_kinds: tuple[str, ...] = tuple(binance.STREAMS)
 
     def connections(self, symbols: list[str], kinds: list[str]) -> list[Connection]:
         urls = binance.connection_urls(symbols, kinds)
@@ -76,9 +76,9 @@ class HyperliquidAdapter:
     book message is already a snapshot.
     """
 
-    name = "hyperliquid"
-    default_symbols = ("BTC", "ETH")
-    stream_kinds = ("depth", "bbo", "trades", "funding")
+    name: str = "hyperliquid"
+    default_symbols: tuple[str, ...] = ("BTC", "ETH")
+    stream_kinds: tuple[str, ...] = ("depth", "bbo", "trades", "funding")
 
     def connections(self, symbols: list[str], kinds: list[str]) -> list[Connection]:
         return [
