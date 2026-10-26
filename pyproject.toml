@@ -5,6 +5,7 @@ description = "24/7 L2 order book collector for Binance USDⓈ-M and Hyperliquid
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "pandas>=3.0.6",
     "pyarrow>=25.0.1",
     "requests>=2.34.2",
     "sortedcontainers>=2.4.0",
@@ -15,6 +16,7 @@ dependencies = [
 [project.scripts]
 market-data-collector = "market_data_collector.main:run"
 market-data-replay = "market_data_collector.replay:cli"
+market-data-validate = "market_data_collector.validate:cli"
 
 [build-system]
 requires = ["uv_build>=0.12.15,<0.13.0"]
@@ -22,6 +24,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.170.11",
     "mypy>=2.4.0",
     "pre-commit>=4.7.0",
     "pytest>=9.1.1",
@@ -29,7 +32,6 @@ dev = [
 ]
 notebook = [
     "ipykernel>=7.4.0",
-    "pandas>=3.0.6",
 ]
 
 [tool.uv]

@@ -1,0 +1,12 @@
+# systemctl enable --now market-data-validate@binance_usdm.timer
+
+[Unit]
+Description=Daily market data validation (%i)
+
+[Timer]
+# 00:30 UTC: yesterday's last hourly files are published by then.
+OnCalendar=*-*-* 00:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

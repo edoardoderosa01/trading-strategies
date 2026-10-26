@@ -1,0 +1,16 @@
+# Daily data-quality report for yesterday (UTC), run by market-data-validate@.timer.
+# Output: journal + /srv/market-data/reports/<venue>/<date>.json (exit 1 if a criterion fails).
+
+[Unit]
+Description=Market data validation report (%i)
+
+[Service]
+Type=oneshot
+User=collector
+Group=collector
+WorkingDirectory=/opt/market-data-collector
+ExecStart=/bin/sh -c 'exec /opt/market-data-collector/.venv/bin/market-data-validate /srv/market-data --venue %i --json /srv/market-data/reports/%i/$(date -u -d yesterday +%%F).json'
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/market-data/reports

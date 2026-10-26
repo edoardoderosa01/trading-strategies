@@ -8,7 +8,7 @@
 #   2. a system user "collector" that owns the data and nothing else
 #   3. the code in /opt/market-data-collector, its locked dependencies (no dev tools)
 #   4. data in /srv/market-data (put this on a disk sized for ~6 GB/day, see the spec)
-#   5. one systemd service per venue
+#   5. one systemd service per venue + a daily validation timer per venue
 set -euo pipefail
 
 REPO_URL="${REPO_URL:?set REPO_URL to the git URL of this repository}"
@@ -36,15 +36,18 @@ if [[ -d "$APP_DIR/.git" ]]; then
 else
     git clone "$REPO_URL" "$APP_DIR"
 fi
-mkdir -p "$APP_DIR/logs" "$DATA_DIR"
+mkdir -p "$APP_DIR/logs" "$DATA_DIR/reports"
 chown -R collector:collector "$APP_DIR" "$DATA_DIR"
 sudo -u collector env UV_CACHE_DIR="$APP_DIR/.uv-cache" \
     uv sync --project "$APP_DIR" --frozen --no-dev --no-group notebook
 
 install -m 0644 "$APP_DIR"/deploy/market-data-collector@.service /etc/systemd/system/
+install -m 0644 "$APP_DIR"/deploy/market-data-validate@.service /etc/systemd/system/
+install -m 0644 "$APP_DIR"/deploy/market-data-validate@.timer /etc/systemd/system/
 systemctl daemon-reload
 for venue in "${VENUES[@]}"; do
     systemctl enable --now "market-data-collector@$venue"
+    systemctl enable --now "market-data-validate@$venue.timer"
 done
 
 chronyc tracking
