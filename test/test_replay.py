@@ -1,11 +1,11 @@
 """
-The slice 5 acceptance test: parquet rebuilt from the raw archive equals the parquet the
-live pipeline wrote, row for row, including dropped old events, a re-fetched snapshot,
-deletes and a second attempt after a gap.
+Acceptance test for persistence: the tables rebuilt from the raw archive equal the tables
+the live pipeline wrote (real Recorder, writer thread), table by table, row by row.
+
+The live side feeds records exactly as main.run_connections does (main.handle: archive,
+then core.on_record), with REST responses built from the Requests the core returns.
 """
 
-import asyncio
-import contextlib
 import json
 
 import pyarrow as pa
@@ -13,144 +13,177 @@ import pyarrow.parquet as pq
 
 from market_data_collector import main as m
 from market_data_collector import replay
-from market_data_collector.orderbook import OrderBookGapError
+from market_data_collector.binance_core import BinanceCore
+from market_data_collector.core import make_record
 from market_data_collector.recorder import Recorder
 from market_data_collector.storage import NS_PER_HOUR
 
 T0 = 493_000 * NS_PER_HOUR
+GRID = {"BTCUSDT": ("0.10", "0.001"), "ETHUSDT": ("0.01", "0.001")}
 
-EXCHANGE_INFO = {
-    "symbols": [
-        {"symbol": "ETHUSDT", "filters": []},
-        {
-            "symbol": "BTCUSDT",
-            "filters": [
-                {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
-                {"filterType": "LOT_SIZE", "stepSize": "0.001"},
-            ],
-        },
+
+def info(symbol):
+    tick, step = GRID[symbol]
+    filters = [
+        {"filterType": "PRICE_FILTER", "tickSize": tick},
+        {"filterType": "LOT_SIZE", "stepSize": step},
     ]
-}
+    return {"symbols": [{"symbol": symbol, "filters": filters}]}
 
 
-def raw_event(first_id, final_id, prev_final_id, bids=(), asks=()):
-    return {
-        "e": "depthUpdate",
-        "E": 1,
-        "T": 1,
-        "s": "BTCUSDT",
-        "U": first_id,
-        "u": final_id,
-        "pu": prev_final_id,
-        "b": [list(level) for level in bids],
-        "a": [list(level) for level in asks],
-    }
+class Live:
+    """Feeds records through main.handle with a real Recorder; tracks requested epochs."""
 
+    def __init__(self, recorder):
+        self.recorder = recorder
+        self.core = BinanceCore(["BTCUSDT", "ETHUSDT"], recorder)
+        self.ts = T0
+        self.epoch = {}
 
-def make_reader(events, start_ns):
-    async def fake_reader(url, queue):
-        for i, event in enumerate(events):
-            queue.put_nowait((start_ns + i, start_ns + i, json.dumps(event)))
-        await asyncio.sleep(3600)
+    def feed(self, record):
+        for request in m.handle(record, self.core, self.recorder):
+            self.epoch[(request.symbol, request.kind)] = request.epoch
 
-    return fake_reader
+    def tick(self, step=1_000_000):
+        self.ts += step
+        return self.ts
 
+    def control(self, kind, data="{}"):
+        self.feed(make_record(kind, self.tick(), None, data))
 
-def read_dir(path):
-    """All parquet files under path as one table, in file order (one hour here)."""
-    files = sorted(path.rglob("*.parquet"))
-    return pa.concat_tables([pq.read_table(f) for f in files])
+    def rest(self, kind, symbol, payload, epoch=None):
+        epoch = self.epoch[(symbol, kind)] if epoch is None else epoch
+        ts = self.tick()
+        self.feed(make_record(kind, ts, None, json.dumps(payload), symbol=symbol, epoch=epoch))
 
+    def ws(self, data, conn="public"):
+        ts = self.tick()
+        text = json.dumps({"stream": f"{data['s'].lower()}@x", "data": data})
+        self.feed(make_record("ws", ts, ts, text, conn=conn))
 
-def run_live(monkeypatch, tmp_path):
-    """Two attempts through the real consumer and a real Recorder; return the data root."""
-    snapshots = iter(
-        [
-            {"lastUpdateId": 5, "E": 1, "T": 1, "bids": [], "asks": []},  # too old: re-fetched
+    def depth(self, symbol, first, final, prev, bids=(), asks=()):
+        self.ws(
             {
-                "lastUpdateId": 10,
-                "E": 2,
-                "T": 2,
-                "bids": [["99.0", "1.000"], ["98.0", "2.000"]],
-                "asks": [["100.0", "1.000"]],
-            },
-            {"lastUpdateId": 50, "E": 3, "T": 3, "bids": [["90.0", "1"]], "asks": [["91.0", "1"]]},
-        ]
-    )
-    monkeypatch.setattr(m, "get_exchange_info", lambda: EXCHANGE_INFO)
-    monkeypatch.setattr(m, "get_snapshot", lambda symbol, limit: next(snapshots))
-    monkeypatch.setattr(m, "SNAPSHOT_RETRY_DELAY", 0)
-    # REST receive times come from time.time_ns(): pin them inside the test's hour.
-    monkeypatch.setattr(m.time, "time_ns", lambda: T0 + 500)
-
-    attempt_1 = [
-        raw_event(9, 11, 8, bids=[["99.0", "3.000"]]),  # first event: aligns with snapshot 10
-        raw_event(12, 14, 11, bids=[["98.0", "0"]]),  # delete a level
-        raw_event(15, 16, 99),  # gap: pu does not chain, the attempt ends
-    ]
-    attempt_2 = [
-        raw_event(40, 45, 39),  # older than snapshot 50: dropped, not recorded
-        raw_event(48, 52, 47, asks=[["91.0", "0"], ["92.0", "4"]]),
-        raw_event(53, 55, 52, bids=[["90.5", "1"]]),
-    ]
-
-    with Recorder(tmp_path, "binance_usdm", "BTCUSDT", run_id="LIVE") as recorder:
-        monkeypatch.setattr(m, "connect_to_websocket", make_reader(attempt_1, T0))
-        with contextlib.suppress(OrderBookGapError):  # attempt 1 ends on its gap
-            asyncio.run(m.bootstrap_and_consume(recorder=recorder))
-        monkeypatch.setattr(m, "connect_to_websocket", make_reader(attempt_2, T0 + 1_000))
-        asyncio.run(m.bootstrap_and_consume(n_events=2, recorder=recorder))
-    return tmp_path
+                "e": "depthUpdate", "E": 1, "T": 1, "s": symbol, "U": first, "u": final,
+                "pu": prev, "b": [list(b) for b in bids], "a": [list(a) for a in asks],
+            }
+        )  # fmt: skip
 
 
-def test_replay_reproduces_live_parquet_exactly(monkeypatch, tmp_path):
-    data = run_live(monkeypatch, tmp_path / "data")
-    live = read_dir(data / "parquet")
-
-    replay.replay_archive(data, tmp_path / "replayed", "binance_usdm", "BTCUSDT")
-    replayed = read_dir(tmp_path / "replayed" / "parquet")
-
-    assert replayed.equals(live)
-    # Sanity on what was recorded: 2 snapshots (3 + 2 levels) and 4 applied events (5 levels);
-    # the stale snapshot, the gap event and the old event are not in the table.
-    assert live.num_rows == 3 + 2 + 5
-    assert live.column("is_snapshot").to_pylist().count(True) == 5
+def snapshot(last_id, bids, asks):
+    return {"lastUpdateId": last_id, "E": 2, "T": 2, "bids": bids, "asks": asks}
 
 
-def test_replay_reads_an_unfinished_part_file(monkeypatch, tmp_path):
-    data = run_live(monkeypatch, tmp_path / "data")
-    (raw_file,) = (data / "raw").rglob("*.jsonl.zst")
-    raw_file.rename(raw_file.with_name(raw_file.name + ".part"))  # as if killed before closing
+def run_live(root):
+    with Recorder(root, "binance_usdm", run_id="LIVE") as recorder:
+        live = Live(recorder)
+        live.control("start", json.dumps({"symbols": ["BTCUSDT", "ETHUSDT"]}))
+        live.control("connect")
+        live.rest("instrument", "BTCUSDT", info("BTCUSDT"))
+        live.rest("instrument", "ETHUSDT", info("ETHUSDT"))
+        # BTC: first event, a snapshot too old (re-fetched), then an aligned one.
+        live.depth("BTCUSDT", 9, 11, 8, bids=[["99.0", "3.000"]])
+        live.rest("snapshot", "BTCUSDT", snapshot(5, [], []))
+        live.rest(
+            "snapshot", "BTCUSDT", snapshot(10, [["99.0", "1"], ["98.0", "2"]], [["100.0", "1"]])
+        )
+        # ETH: an event older than its snapshot is dropped, the next one aligns.
+        live.depth("ETHUSDT", 1, 4, 0)
+        live.depth("ETHUSDT", 5, 8, 4, asks=[["2000.00", "1"]])
+        live.rest("snapshot", "ETHUSDT", snapshot(6, [["1999.99", "1"]], [["2000.01", "1"]]))
+        # Streams that need no sync.
+        live.ws(
+            {"e": "aggTrade", "E": 3, "a": 1, "s": "BTCUSDT", "p": "100.0", "q": "0.5",
+             "f": 1, "l": 2, "T": 3, "m": True},
+            conn="market",
+        )  # fmt: skip
+        live.ws(
+            {"e": "bookTicker", "u": 12, "s": "BTCUSDT", "b": "99.0", "B": "3", "a": "100.0",
+             "A": "1", "T": 3, "E": 3}
+        )  # fmt: skip
+        live.ws(
+            {"e": "markPriceUpdate", "E": 3, "s": "ETHUSDT", "p": "2000.12345678",
+             "i": "2000.1", "r": "0.0001", "T": 9},
+            conn="market",
+        )  # fmt: skip
+        # BTC: a delete, then a gap: only BTC resyncs.
+        live.depth("BTCUSDT", 12, 14, 11, bids=[["98.0", "0"]])
+        old_epoch = live.epoch[("BTCUSDT", "snapshot")]
+        live.depth("BTCUSDT", 15, 16, 99)
+        live.rest("snapshot", "BTCUSDT", snapshot(15, [], []), epoch=old_epoch)  # stale: ignored
+        live.depth("ETHUSDT", 9, 9, 8, bids=[["1999.98", "4"]])  # ETH unaffected
+        live.rest("instrument", "BTCUSDT", info("BTCUSDT"))
+        live.depth("BTCUSDT", 20, 22, 19)
+        live.rest("snapshot", "BTCUSDT", snapshot(21, [["90.0", "1"]], [["91.0", "1"]]))
+        # A REST-consistency check on ETH (matches the book: no mismatch).
+        live.rest("check", "ETHUSDT", snapshot(9, [["1999.99", "1"], ["1999.98", "4"]],
+                                               [["2000.00", "1"], ["2000.01", "1"]]),
+                  epoch=live.epoch[("ETHUSDT", "snapshot")])  # fmt: skip
+        # Next hour: a checkpoint precedes the event in the new file.
+        live.tick(NS_PER_HOUR)
+        live.depth("ETHUSDT", 10, 10, 9, asks=[["2000.02", "2"]])
+        # Connection lost and back.
+        live.control("disconnect", "StreamStaleError")
+        live.control("connect")
+        live.rest("instrument", "ETHUSDT", info("ETHUSDT"))
+        live.depth("ETHUSDT", 30, 31, 29)
+        live.rest("snapshot", "ETHUSDT", snapshot(30, [["1999.00", "1"]], [["2001.00", "1"]]))
+        live.control("disconnect", "shutdown")
+    return root
 
-    replay.replay_archive(data, tmp_path / "replayed", "binance_usdm", "BTCUSDT")
 
-    assert read_dir(tmp_path / "replayed" / "parquet").equals(read_dir(data / "parquet"))
+def tables(root):
+    """Every parquet table partition as one table (files concatenated in path order)."""
+    out = {}
+    for path in sorted((root / "parquet").rglob("*.parquet")):
+        rel = path.relative_to(root / "parquet")
+        key = "/".join(p for p in rel.parts[:-1] if not p.startswith("date="))
+        out.setdefault(key, []).append(pq.read_table(path))
+    return {key: pa.concat_tables(parts) for key, parts in out.items()}
 
 
-def test_attempt_after_parse_error_is_skipped_until_next_instrument():
-    instrument = {"kind": "instrument", "recv_ts_ns": T0, "recv_mono_ns": None}
-    instrument["data"] = json.dumps({"symbols": [EXCHANGE_INFO["symbols"][1]]})
-    records = [
-        instrument,
-        {"kind": "depth", "recv_ts_ns": T0, "recv_mono_ns": 0, "data": "not json"},
-        {
-            "kind": "snapshot",
-            "recv_ts_ns": T0,
-            "recv_mono_ns": None,
-            "data": json.dumps({"lastUpdateId": 10, "bids": [], "asks": []}),
-        },
-    ]
+def test_replay_reproduces_every_live_table_exactly(tmp_path):
+    live = tables(run_live(tmp_path / "data"))
 
+    replay.replay_archive(tmp_path / "data", tmp_path / "replayed", "binance_usdm")
+    replayed = tables(tmp_path / "replayed")
+
+    assert sorted(replayed) == sorted(live)
+    for key in live:
+        assert replayed[key].equals(live[key]), key
+    # Sanity on what was recorded.
+    assert sorted(k.split("/")[0] for k in live) == [
+        "bbo", "checks", "depth", "depth", "funding", "status", "status", "trades"
+    ]  # fmt: skip
+    (check,) = live["checks/venue=binance_usdm/symbol=ETHUSDT"].to_pylist()
+    # 1999.98 was last set by the event with u=9 = the snapshot's id: excluded, because
+    # Binance's own sync rule re-applies an event with u == lastUpdateId (not surely inside).
+    assert (check["mismatches"], check["levels_compared"], check["levels_excluded"]) == (0, 3, 1)
+    btc_states = live["status/venue=binance_usdm/symbol=BTCUSDT"].column("state").to_pylist()
+    # start, sync, gap, resync, disconnect (BTC is not resynced after the reconnect, so the
+    # final shutdown finds it already down and writes no row).
+    assert btc_states == ["down", "buffering", "live", "down", "buffering", "live", "down"]
+    eth_depth = live["depth/venue=binance_usdm/symbol=ETHUSDT/book=full"]
+    # snapshot rows: first snapshot (2 levels) + hourly checkpoint (2 bids + 2 asks) + the
+    # snapshot after the reconnect (2)
+    assert eth_depth.column("is_snapshot").to_pylist().count(True) == 2 + 4 + 2
+
+
+def test_replay_reads_an_unfinished_part_file(tmp_path):
+    data = run_live(tmp_path / "data")
+    for raw_file in (data / "raw").rglob("*.jsonl.zst"):
+        raw_file.rename(raw_file.with_name(raw_file.name + ".part"))  # as if killed
+
+    replay.replay_archive(data, tmp_path / "replayed", "binance_usdm")
+
+    live, replayed = tables(data), tables(tmp_path / "replayed")
+    assert all(replayed[key].equals(live[key]) for key in live)
+
+
+def test_records_before_the_first_start_are_skipped():
     class Collect:
-        def __init__(self):
-            self.calls = []
+        def __getattr__(self, name):
+            return lambda *args: None
 
-        def snapshot(self, snapshot, instrument):
-            self.calls.append("snapshot")
-
-        def update(self, event, instrument):
-            self.calls.append("update")
-
-    sink = Collect()
-    assert replay.replay_records(records, "BTCUSDT", sink) == 3
-    assert sink.calls == []  # live, the attempt died at the bad message: nothing was loaded
+    records = [make_record("connect", T0, None, "{}")]
+    assert replay.replay_records(records, "binance_usdm", Collect()) == 1

@@ -1,25 +1,31 @@
+"""
+The live runner and supervisor. No network: readers and REST calls are faked; the venue core
+is the real one unless a test replaces it.
+"""
+
 import asyncio
 import json
 import os
 import signal
-from decimal import Decimal
+import time
 from importlib.metadata import entry_points
 
 import pytest
 
 from market_data_collector import main as m
-from market_data_collector.events import BookSnapshot, DepthUpdate
-from market_data_collector.instruments import Instrument, InstrumentError
-from market_data_collector.orderbook import CrossedBookError, OrderBook, OrderBookGapError
+from market_data_collector.core import Request, make_record
+from market_data_collector.orderbook import CrossedBookError
 from market_data_collector.recorder import WriterError
-from market_data_collector.rest_client import ExchangeInfoError, SnapshotError
+from market_data_collector.rest_client import SnapshotError
+from market_data_collector.storage import raw_files, read_raw
+from market_data_collector.venues import BinanceAdapter
 from market_data_collector.websocket_client import (
     QueueOverflowError,
     StreamClosedError,
     StreamStaleError,
 )
 
-FAKE_EXCHANGE_INFO = {
+EXCHANGE_INFO = {
     "symbols": [
         {
             "symbol": "BTCUSDT",
@@ -32,86 +38,169 @@ FAKE_EXCHANGE_INFO = {
 }
 
 
+def depth_text(first, final, prev, bids=(), asks=()):
+    data = {
+        "e": "depthUpdate", "E": 1, "T": 1, "s": "BTCUSDT", "U": first, "u": final,
+        "pu": prev, "b": [list(b) for b in bids], "a": [list(a) for a in asks],
+    }  # fmt: skip
+    return json.dumps({"stream": "btcusdt@depth@100ms", "data": data})
+
+
+class FakeAdapter(BinanceAdapter):
+    """The real Binance adapter and core, with scripted REST responses."""
+
+    def __init__(self, snapshots=(), fetch_errors=0):
+        self.snapshots = list(snapshots)
+        self.fetch_errors = fetch_errors
+        self.requests = []
+
+    def fetch(self, request):
+        self.requests.append(request)
+        if self.fetch_errors:
+            self.fetch_errors -= 1
+            raise SnapshotError("binance down")
+        if request.kind == "instrument":
+            return EXCHANGE_INFO
+        return self.snapshots.pop(0)
+
+
+def scripted_readers(texts_by_conn, delay_s=0.3):
+    """
+    Fake read_connection: after delay_s (live, messages keep flowing while the instrument
+    is fetched; here the script would be over before it arrives), puts each scripted message
+    as a ws record, then waits forever.
+    """
+
+    async def fake(name, url, queue, subscribe=(), keepalive=None, stale_after_s=10):
+        forever = asyncio.Event()  # not asyncio.sleep: some tests patch it
+        if texts_by_conn.get(name):
+            await asyncio.to_thread(time.sleep, delay_s)  # a real wait, even if sleep is patched
+        for i, text in enumerate(texts_by_conn.get(name, [])):
+            queue.put_nowait(make_record("ws", 1_000 + i, i, text, conn=name))
+        await forever.wait()
+
+    return fake
+
+
 @pytest.fixture(autouse=True)
-def fake_exchange_info(monkeypatch, tmp_path):
-    """Keep every test in this file off the network, and its files in a temporary directory."""
-    monkeypatch.setattr(m, "get_exchange_info", lambda: FAKE_EXCHANGE_INFO)
+def no_waiting(monkeypatch, tmp_path):
+    """Keep every test fast, off the network, and its files in a temporary directory."""
     monkeypatch.setattr(m, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(m, "SNAPSHOT_RETRY_DELAY", 0)
+    monkeypatch.setattr(m.random, "uniform", lambda a, b: 1.0)
 
 
-def test_reader_failure_surface_as_stream_closed(monkeypatch):
-    """
-    Test that if the reader task fails, it raises a StreamClosedError.
-    """
+def use(monkeypatch, adapter):
+    monkeypatch.setitem(m.ADAPTERS, "binance_usdm", adapter)
 
-    async def failed_reader(url, queue):
-        raise ValueError("Socket died")
 
-    monkeypatch.setattr(m, "connect_to_websocket", failed_reader)
-    monkeypatch.setattr(
-        m,
-        "get_snapshot",
-        lambda symbol, limit: {"bids": [], "asks": [], "lastUpdateId": 1},
-    )
-    monkeypatch.setattr(m, "QUEUE_TIMEOUT", 0.1)
+def archived(tmp_path):
+    return [r for f in raw_files(tmp_path, "binance_usdm") for r in read_raw(f)]
+
+
+# --- next_record ---
+
+
+def run_next_record(reader_coro):
+    async def scenario():
+        queue = asyncio.Queue()
+        reader = asyncio.create_task(reader_coro, name="public")
+        return await asyncio.wait_for(m.next_record(queue, {reader}), timeout=2)
+
+    return asyncio.run(scenario())
+
+
+def test_dead_reader_surfaces_as_stream_closed_at_once():
+    async def died():
+        raise ValueError("socket died")
 
     with pytest.raises(StreamClosedError):
-        asyncio.run(m.bootstrap_and_consume())
+        run_next_record(died())
 
 
-def test_silent_stream_raises_stale(monkeypatch):
-    """
-    Test that if the reader task is silent, it raises a StreamStaleError
-    after QUEUE_TIMEOUT seconds.
-    """
+@pytest.mark.parametrize("error", [QueueOverflowError("full"), StreamStaleError("silent")])
+def test_reader_stream_errors_keep_their_type(error):
+    async def failed():
+        raise error
 
-    async def silent_reader(url, queue):
-        await asyncio.sleep(3600)
-
-    monkeypatch.setattr(m, "connect_to_websocket", silent_reader)
-    monkeypatch.setattr(
-        m,
-        "get_snapshot",
-        lambda symbol, limit: {"bids": [], "asks": [], "lastUpdateId": 1},
-    )
-    monkeypatch.setattr(m, "QUEUE_TIMEOUT", 0.1)
-
-    with pytest.raises(StreamStaleError):
-        asyncio.run(m.bootstrap_and_consume())
+    with pytest.raises(type(error)):
+        run_next_record(failed())
 
 
-def test_reader_overflow_keeps_its_type(monkeypatch):
-    async def overflowing_reader(url, queue):
-        raise QueueOverflowError("Queue full")
+# --- one connection attempt, end to end ---
 
-    monkeypatch.setattr(m, "connect_to_websocket", overflowing_reader)
-    monkeypatch.setattr(
-        m,
-        "get_snapshot",
-        lambda symbol, limit: {"bids": [], "asks": [], "lastUpdateId": 1},
-    )
-    monkeypatch.setattr(m, "QUEUE_TIMEOUT", 0.1)
 
-    with pytest.raises(QueueOverflowError):
-        asyncio.run(m.bootstrap_and_consume())
+def test_records_are_archived_in_the_order_the_core_saw_them(monkeypatch, tmp_path):
+    adapter = FakeAdapter(snapshots=[{"lastUpdateId": 10, "bids": [["99.0", "1"]], "asks": []}])
+    use(monkeypatch, adapter)
+    texts = [depth_text(9, 11, 8), depth_text(12, 13, 11)]
+    monkeypatch.setattr(m, "read_connection", scripted_readers({"public": texts}))
+
+    asyncio.run(m.main(symbols=["BTCUSDT"], kinds=["depth"], data_dir=tmp_path, n_records=4))
+
+    kinds = [r["kind"] for r in archived(tmp_path)]
+    assert kinds == ["start", "connect", "instrument", "ws", "ws", "snapshot", "disconnect"]
+    assert [r.kind for r in adapter.requests] == ["instrument", "snapshot"]
+
+
+def test_rest_failures_are_retried_inside_the_attempt(monkeypatch, tmp_path):
+    adapter = FakeAdapter(fetch_errors=2)
+    use(monkeypatch, adapter)
+    sleeps = []
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(seconds):
+        sleeps.append(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(m.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(m, "read_connection", scripted_readers({}))
+
+    asyncio.run(m.main(symbols=["BTCUSDT"], kinds=["depth"], data_dir=tmp_path, n_records=1))
+
+    assert sleeps[:2] == [2, 4]  # backoff between the failed calls
+    assert [r["kind"] for r in archived(tmp_path)][2] == "instrument"
+
+
+# --- supervisor ---
 
 
 class StopLoop(Exception):
-    """Not handled by main(): the only way for the test to end its infinite loop."""
+    """Not handled by main(): the only way for a test to end its infinite loop."""
 
 
-def test_backoff_grows_then_resets_after_live(monkeypatch):
-    script = [
-        (False, SnapshotError("binance down")),
-        (False, OrderBookGapError("stale snapshot")),
-        (True, StreamClosedError("24h disconnect")),
-        (False, StopLoop("end of test")),
-    ]
+class FakeCore:
+    """Records what it was given; live_books() answers from the current script step."""
 
-    async def fake_bootstrap(symbol, speed, n_events, live, recorder):
+    def __init__(self):
+        self.records = []
+        self.live = False
+        self.counts = {}
+
+    def on_record(self, record):
+        self.records.append(record["kind"])
+        return []
+
+    def check_requests(self):
+        return []
+
+    def live_books(self):
+        return [("BTCUSDT", "full")] if self.live else []
+
+    def summary(self):
+        return []
+
+
+def supervise(monkeypatch, tmp_path, script):
+    """Run main() with run_connections replaced by a script of (went_live, error)."""
+    core = FakeCore()
+    adapter = FakeAdapter()
+    adapter.new_core = lambda symbols, sink: core
+    use(monkeypatch, adapter)
+
+    async def fake_run_connections(adapter, core_, recorder, symbols, kinds, n_records, check):
         went_live, error = script.pop(0)
-        if went_live:
-            live.set()
+        core.live = went_live
         raise error
 
     sleeps = []
@@ -119,244 +208,87 @@ def test_backoff_grows_then_resets_after_live(monkeypatch):
     async def fake_sleep(seconds):
         sleeps.append(seconds)
 
-    monkeypatch.setattr(m, "bootstrap_and_consume", fake_bootstrap)
+    monkeypatch.setattr(m, "run_connections", fake_run_connections)
     monkeypatch.setattr(m.asyncio, "sleep", fake_sleep)
-    monkeypatch.setattr(m.random, "uniform", lambda a, b: 1.0)
+    return core, sleeps
 
+
+def test_backoff_grows_then_resets_after_live(monkeypatch, tmp_path):
+    script = [
+        (False, StreamClosedError("refused")),
+        (False, StreamStaleError("silent")),
+        (True, StreamClosedError("24h disconnect")),
+        (False, StopLoop("end of test")),
+    ]
+    core, sleeps = supervise(monkeypatch, tmp_path, script)
     with pytest.raises(StopLoop):
-        asyncio.run(m.main())
-
+        asyncio.run(m.main(data_dir=tmp_path))
     assert sleeps == [2, 4, 2]
+    assert core.records.count("disconnect") == 3
 
 
-def make_reader(events):
-    async def fake_reader(url, queue):
-        for event in events:
-            queue.put_nowait((0, 0, json.dumps(event)))
-        await asyncio.sleep(3600)
-
-    return fake_reader
-
-
-def raw_event(first_id, final_id, prev_final_id, bids=(), asks=()):
-    """A valid Binance depthUpdate message, as the reader would enqueue it."""
-    return {
-        "e": "depthUpdate",
-        "E": 0,
-        "T": 0,
-        "s": "BTCUSDT",
-        "U": first_id,
-        "u": final_id,
-        "pu": prev_final_id,
-        "b": [list(level) for level in bids],
-        "a": [list(level) for level in asks],
-    }
-
-
-def test_crossed_book_raises(monkeypatch):
-    snapshot = {"bids": [["101", "1"]], "asks": [["100", "1"]], "lastUpdateId": 10}
-    events = [raw_event(9, 11, 8)]
-
-    monkeypatch.setattr(m, "connect_to_websocket", make_reader(events))
-    monkeypatch.setattr(m, "get_snapshot", lambda symbol, limit: snapshot)
-
-    with pytest.raises(CrossedBookError):
-        asyncio.run(m.bootstrap_and_consume())
-
-
-def test_old_events_skipped_and_book_goes_live(monkeypatch):
-    snapshot = {"bids": [["99", "1"]], "asks": [["100", "1"]], "lastUpdateId": 10}
-    events = [
-        raw_event(5, 9, 4, bids=[["98", "1"]]),
-        raw_event(9, 11, 9),
-    ]
-    live = asyncio.Event()
-
-    monkeypatch.setattr(m, "connect_to_websocket", make_reader(events))
-    monkeypatch.setattr(m, "get_snapshot", lambda symbol, limit: snapshot)
-
-    asyncio.run(m.bootstrap_and_consume(n_events=1, live=live))
-
-    assert live.is_set()
-
-
-def test_empty_side_does_not_crash_cross_check(monkeypatch):
-    snapshot = {"bids": [["99", "1"]], "asks": [], "lastUpdateId": 10}
-    events = [raw_event(9, 11, 8)]
-
-    monkeypatch.setattr(m, "connect_to_websocket", make_reader(events))
-    monkeypatch.setattr(m, "get_snapshot", lambda symbol, limit: snapshot)
-
-    asyncio.run(m.bootstrap_and_consume(n_events=1))
-
-
-def test_crossed_book_stops_main_without_retry(monkeypatch):
-    async def fake_bootstrap(symbol, speed, n_events, live, recorder):
-        raise CrossedBookError("bad book")
-
-    sleeps = []
-
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(m, "bootstrap_and_consume", fake_bootstrap)
-    monkeypatch.setattr(m.asyncio, "sleep", fake_sleep)
-
-    with pytest.raises(CrossedBookError):
-        asyncio.run(m.main())
-
+@pytest.mark.parametrize("error", [CrossedBookError("bug"), WriterError("disk full")])
+def test_fatal_errors_are_not_retried(monkeypatch, tmp_path, error):
+    _, sleeps = supervise(monkeypatch, tmp_path, [(True, error)])
+    with pytest.raises(type(error)):
+        asyncio.run(m.main(data_dir=tmp_path))
     assert sleeps == []
 
 
-def test_old_snapshot_is_refetched_without_reconnecting(monkeypatch):
-    snapshots = [
-        {"bids": [], "asks": [], "lastUpdateId": 5},
-        {"bids": [], "asks": [], "lastUpdateId": 10},
-    ]
-    calls = []
+def test_sigterm_closes_files_and_archives_the_shutdown(monkeypatch, tmp_path):
+    use(monkeypatch, FakeAdapter())
 
-    def fake_get_snapshot(symbol, limit):
-        calls.append(symbol)
-        return snapshots.pop(0)
-
-    events = [raw_event(9, 11, 8)]
-    live = asyncio.Event()
-
-    monkeypatch.setattr(m, "connect_to_websocket", make_reader(events))
-    monkeypatch.setattr(m, "get_snapshot", fake_get_snapshot)
-    monkeypatch.setattr(m, "SNAPSHOT_RETRY_DELAY", 0)
-
-    asyncio.run(m.bootstrap_and_consume(n_events=1, live=live))
-
-    assert len(calls) == 2
-    assert live.is_set()
-
-
-def test_snapshot_never_aligned_raises_snapshot_error(monkeypatch):
-    calls = []
-
-    def always_old_snapshot(symbol, limit):
-        calls.append(symbol)
-        return {"bids": [], "asks": [], "lastUpdateId": 5}
-
-    events = [raw_event(9, 11, 8)]
-
-    monkeypatch.setattr(m, "connect_to_websocket", make_reader(events))
-    monkeypatch.setattr(m, "get_snapshot", always_old_snapshot)
-    monkeypatch.setattr(m, "SNAPSHOT_RETRY_DELAY", 0)
-
-    with pytest.raises(SnapshotError):
-        asyncio.run(m.bootstrap_and_consume())
-
-    assert len(calls) == m.SNAPSHOT_MAX_TRIES
-
-
-def test_runs_until_error_when_no_event_limit(monkeypatch):
-    snapshot = {"bids": [["99", "1"]], "asks": [["100", "1"]], "lastUpdateId": 10}
-    events = [
-        raw_event(9, 11, 8),
-        raw_event(12, 13, 11),
-        raw_event(14, 15, 13),
-    ]
-    live = asyncio.Event()
-
-    monkeypatch.setattr(m, "connect_to_websocket", make_reader(events))
-    monkeypatch.setattr(m, "get_snapshot", lambda symbol, limit: snapshot)
-    monkeypatch.setattr(m, "QUEUE_TIMEOUT", 0.1)
-
-    with pytest.raises(StreamStaleError):
-        asyncio.run(m.bootstrap_and_consume(live=live))
-
-    assert live.is_set()
-
-
-def test_console_script_points_to_run():
-    (entry_point,) = entry_points(group="console_scripts", name="market-data-collector")
-    assert entry_point.load() is m.run
-
-
-@pytest.mark.parametrize("error", [ExchangeInfoError("down"), InstrumentError("off grid")])
-def test_instrument_errors_are_retried(monkeypatch, error):
-    script = iter([error, StopLoop("end of test")])
-
-    async def fake_bootstrap(symbol, speed, n_events, live, recorder):
-        raise next(script)
-
-    sleeps = []
-
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(m, "bootstrap_and_consume", fake_bootstrap)
-    monkeypatch.setattr(m.asyncio, "sleep", fake_sleep)
-    monkeypatch.setattr(m.random, "uniform", lambda a, b: 1.0)
-
-    with pytest.raises(StopLoop):
-        asyncio.run(m.main())
-
-    assert sleeps == [2]
-
-
-def test_dead_reader_is_detected_without_waiting_for_timeout(monkeypatch):
-    async def failed_reader(url, queue):
-        raise ValueError("Socket died")
-
-    monkeypatch.setattr(m, "connect_to_websocket", failed_reader)
-    monkeypatch.setattr(m, "QUEUE_TIMEOUT", 30)
-
-    async def run_with_deadline():
-        # Must fail well before QUEUE_TIMEOUT: waiting on the queue alone would take 30 s.
-        await asyncio.wait_for(m.bootstrap_and_consume(), timeout=2)
-
-    with pytest.raises(StreamClosedError):
-        asyncio.run(run_with_deadline())
-
-
-def test_heartbeat_line_shows_top_of_book_in_exchange_units():
-    btc = Instrument("BTCUSDT", Decimal("0.10"), Decimal("0.001"))
-    book = OrderBook()
-    book.load_snapshot(
-        BookSnapshot("BTCUSDT", 10, 0, bids=((812801, 8822),), asks=((812803, 1500),))
-    )
-    event = DepthUpdate("BTCUSDT", 9, 11, 8, 1_000, 1_000, 1_250_000_000, 0, (), ())
-
-    line = m.heartbeat_line(book, btc, event, processed=42)
-
-    assert "42 events" in line
-    assert "bid 81280.10 x 8.822" in line
-    assert "ask 81280.30 x 1.500" in line
-    assert "spread 2 ticks" in line
-    assert "recv-exch 250 ms" in line
-
-
-def test_writer_error_is_fatal_not_retried(monkeypatch):
-    async def fake_bootstrap(symbol, speed, n_events, live, recorder):
-        raise WriterError("disk full")
-
-    sleeps = []
-
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(m, "bootstrap_and_consume", fake_bootstrap)
-    monkeypatch.setattr(m.asyncio, "sleep", fake_sleep)
-
-    with pytest.raises(WriterError):
-        asyncio.run(m.main())
-
-    assert sleeps == []
-
-
-def test_sigterm_closes_files_cleanly(monkeypatch, tmp_path):
-    async def recording_bootstrap(symbol, speed, n_events, live, recorder):
-        recorder.raw("depth", 1_000, 0, "{}")
+    async def until_signal(adapter, core, recorder, symbols, kinds, n_records, check):
         os.kill(os.getpid(), signal.SIGTERM)  # what systemd sends on stop
         await asyncio.Event().wait()  # would run forever without the signal
 
-    monkeypatch.setattr(m, "bootstrap_and_consume", recording_bootstrap)
-
+    monkeypatch.setattr(m, "run_connections", until_signal)
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(m.main(data_dir=tmp_path))
+        asyncio.run(m.main(symbols=["BTCUSDT"], data_dir=tmp_path))
 
-    assert list(tmp_path.rglob("*.jsonl.zst"))  # published under its final name
     assert not list(tmp_path.rglob("*.part"))
+    records = archived(tmp_path)
+    assert (records[-1]["kind"], records[-1]["data"]) == ("disconnect", "shutdown")
+    assert list(tmp_path.rglob("status/**/*.parquet"))  # the "down" rows were published
+
+
+# --- Fetcher ---
+
+
+def test_fetched_response_enters_the_queue_with_symbol_and_epoch():
+    async def scenario():
+        queue = asyncio.Queue()
+        fetcher = m.Fetcher(FakeAdapter(), queue)
+        fetcher.submit([Request("instrument", "BTCUSDT", epoch=7)])
+        return await asyncio.wait_for(queue.get(), timeout=2)
+
+    record = asyncio.run(scenario())
+    assert (record["kind"], record["symbol"], record["epoch"]) == ("instrument", "BTCUSDT", 7)
+    assert json.loads(record["data"]) == EXCHANGE_INFO
+
+
+# --- entry points ---
+
+
+def test_console_scripts_point_to_entry_functions():
+    (collector,) = entry_points(group="console_scripts", name="market-data-collector")
+    (replay,) = entry_points(group="console_scripts", name="market-data-replay")
+    assert collector.load() is m.run
+    assert replay.value == "market_data_collector.replay:cli"
+
+
+def test_cli_defaults_and_lists():
+    args = m.parse_args(["--venue", "binance_usdm", "--symbols", "BTCUSDT,ETHUSDT"])
+    assert args.symbols.split(",") == ["BTCUSDT", "ETHUSDT"]
+    assert args.streams is None
+
+
+def test_heartbeat_reports_rates_per_stream():
+    core = FakeCore()
+    core.counts = {("BTCUSDT", "depth"): 0}
+    heartbeat = m.Heartbeat(core)
+    core.counts = {("BTCUSDT", "depth"): 600}
+    heartbeat._last_mono -= 60
+    (line,) = heartbeat.lines(queue_size=3, writer_queue=4)
+    assert "BTCUSDT depth 10.0/s" in line
+    assert "queue 3, writer queue 4" in line

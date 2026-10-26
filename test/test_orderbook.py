@@ -173,3 +173,47 @@ def test_is_crossed(bid, ask, crossed):
 
 def test_one_sided_book_is_not_crossed():
     assert make_book(bids=[(100, 1)]).is_crossed() is False
+
+
+# --- checkpoint and REST-consistency comparison ---
+
+
+def rest(last_update_id, bids=(), asks=()):
+    return BookSnapshot("BTCUSDT", last_update_id, 0, tuple(bids), tuple(asks))
+
+
+def test_checkpoint_restates_whole_book_best_first():
+    book = make_book(bids=[(99, 1), (100, 2)], asks=[(101, 3)])
+    book.apply_update(event(90, 105, bids=[(98, 5)]))
+    snap = book.checkpoint("BTCUSDT", 7, 8)
+    assert snap.last_update_id == 105
+    assert snap.bids == ((100, 2), (99, 1), (98, 5))
+    assert snap.asks == ((101, 3),)
+    assert (snap.recv_ts_ns, snap.recv_mono_ns) == (7, 8)
+
+
+def test_compare_identical_book_has_no_mismatch():
+    book = make_book(bids=[(99, 1), (100, 2)], asks=[(101, 3)])
+    result = book.compare(rest(100, bids=[(100, 2), (99, 1)], asks=[(101, 3)]), n=20)
+    assert (result.compared, result.excluded, result.mismatches) == (3, 0, 0)
+
+
+def test_compare_finds_wrong_quantity_and_extra_level():
+    book = make_book(bids=[(98, 1), (99, 1), (100, 2)], asks=[(101, 3)])
+    # REST says 100 has qty 5 and 99 does not exist: two mismatches inside the range.
+    result = book.compare(rest(100, bids=[(100, 5), (98, 1)], asks=[(101, 3)]), n=20)
+    assert result.mismatches == 2
+    assert result.examples[0].startswith("99:")
+
+
+def test_compare_excludes_levels_updated_at_or_after_the_snapshot():
+    book = make_book(bids=[(100, 2)], asks=[(101, 3)], last_update_id=100)
+    book.apply_update(event(95, 110, bids=[(100, 7)]))  # straddles REST id 105
+    result = book.compare(rest(105, bids=[(100, 4)], asks=[(101, 3)]), n=20)
+    assert (result.compared, result.excluded, result.mismatches) == (1, 1, 0)
+
+
+def test_compare_only_looks_at_top_n_range():
+    book = make_book(bids=[(90, 9), (100, 2)], asks=[(101, 3)])
+    result = book.compare(rest(100, bids=[(100, 2)], asks=[(101, 3)]), n=1)
+    assert result.mismatches == 0  # 90 is outside the snapshot's top-1 range

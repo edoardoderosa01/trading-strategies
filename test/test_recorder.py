@@ -16,22 +16,24 @@ def update(recv_ts_ns):
     return DepthUpdate("BTCUSDT", 9, 11, 8, 1, 1, recv_ts_ns, 0, ((100, 1),), ())
 
 
-def test_writes_raw_and_parquet_and_publishes_on_exit(tmp_path):
-    with rec.Recorder(tmp_path, "v", "BTCUSDT", run_id="RUN") as recorder:
-        recorder.raw("depth", T0, 5, '{"e": "depthUpdate"}')
-        recorder.update(update(T0), BTC)
+def record(recv_ts_ns, data="{}"):
+    return {"kind": "ws", "recv_ts_ns": recv_ts_ns, "recv_mono_ns": 5, "data": data}
 
-    (raw_file,) = raw_files(tmp_path, "v", "BTCUSDT")
-    assert list(read_raw(raw_file)) == [
-        {"kind": "depth", "recv_ts_ns": T0, "recv_mono_ns": 5, "data": '{"e": "depthUpdate"}'}
-    ]
+
+def test_writes_raw_and_parquet_and_publishes_on_exit(tmp_path):
+    with rec.Recorder(tmp_path, "v", run_id="RUN") as recorder:
+        recorder.raw(record(T0, '{"e": "depthUpdate"}'))
+        recorder.depth_update(update(T0), BTC, "full")
+
+    (raw_file,) = raw_files(tmp_path, "v")
+    assert list(read_raw(raw_file)) == [record(T0, '{"e": "depthUpdate"}')]
     (parquet_file,) = tmp_path.rglob("*.parquet")
     assert pq.read_table(parquet_file).num_rows == 1
     assert not list(tmp_path.rglob("*.part"))
 
 
 def test_writer_thread_failure_surfaces_as_writer_error(tmp_path, monkeypatch):
-    recorder = rec.Recorder(tmp_path, "v", "BTCUSDT", run_id="RUN")
+    recorder = rec.Recorder(tmp_path, "v", run_id="RUN")
 
     def broken_write(record):
         raise OSError("No space left on device")
@@ -39,14 +41,14 @@ def test_writer_thread_failure_surfaces_as_writer_error(tmp_path, monkeypatch):
     monkeypatch.setattr(recorder._raw, "write", broken_write)
 
     with pytest.raises(rec.WriterError), recorder:
-        recorder.raw("depth", T0, 0, "{}")
+        recorder.raw(record(T0))
         recorder._thread.join(timeout=5)  # wait until the thread has failed
-        recorder.raw("depth", T0, 0, "{}")  # the loop side notices on its next call
+        recorder.raw(record(T0))  # the loop side notices on its next call
 
 
 def test_full_queue_raises_instead_of_blocking(tmp_path):
-    recorder = rec.Recorder(tmp_path, "v", "BTCUSDT", run_id="RUN", max_queue=1)
+    recorder = rec.Recorder(tmp_path, "v", run_id="RUN", max_queue=1)
     # Thread not started (no `with`): nothing drains the queue.
-    recorder.raw("depth", T0, 0, "{}")
+    recorder.raw(record(T0))
     with pytest.raises(rec.WriterError, match="queue full"):
-        recorder.raw("depth", T0, 0, "{}")
+        recorder.raw(record(T0))

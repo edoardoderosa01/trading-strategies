@@ -8,8 +8,11 @@ Complexity, L = levels on one side (~1000 after a snapshot, can grow with diffs)
 - quantity change on an existing level: O(1); new or deleted level: O(log L) amortised
 - best_bid / best_ask / is_crossed: O(1)
 - top_n(n): O(log L + n)
-- load_snapshot: O(L log L); memory: O(L)
+- load_snapshot: O(L log L); memory: O(L), plus O(P) for the per-price "last touched"
+  ids (P = distinct prices updated since the snapshot), used by the REST-consistency check
 """
+
+from dataclasses import dataclass, field
 
 from sortedcontainers import SortedDict
 
@@ -42,6 +45,9 @@ class OrderBook:
         self.asks: SortedDict = SortedDict()  # price_ticks -> qty_steps, best = lowest
         self.last_update_id: int | None = None
         self.synced = False  # True once an event has been aligned with the snapshot
+        # price_ticks -> final_update_id of the last event that set or deleted the level
+        self.bid_touched: dict[int, int] = {}
+        self.ask_touched: dict[int, int] = {}
 
     def load_snapshot(self, snapshot: BookSnapshot) -> None:
         """
@@ -52,9 +58,13 @@ class OrderBook:
         self.asks = SortedDict((price, qty) for price, qty in snapshot.asks if qty > 0)
         self.last_update_id = snapshot.last_update_id
         self.synced = False
+        self.bid_touched = {}
+        self.ask_touched = {}
 
     @staticmethod
-    def _update_side(side: SortedDict, levels: tuple[Level, ...]) -> None:
+    def _update_side(
+        side: SortedDict, touched: dict[int, int], levels: tuple[Level, ...], update_id: int
+    ) -> None:
         """
         Apply absolute level quantities to one side; quantity 0 deletes the level.
         Deleting a level we do not hold is normal (it may have been outside our depth).
@@ -64,6 +74,7 @@ class OrderBook:
                 side.pop(price, None)
             else:
                 side[price] = qty
+            touched[price] = update_id
 
     def apply_update(self, event: DepthUpdate) -> bool:
         """
@@ -72,6 +83,8 @@ class OrderBook:
         Raise OrderBookGapError if the event does not continue the book; the book is
         then unchanged, and the caller must resync from a new snapshot.
         """
+        if self.last_update_id is None:
+            raise OrderBookError("apply_update before load_snapshot")
         if not self.synced:
             if event.final_update_id < self.last_update_id:
                 return False
@@ -84,8 +97,8 @@ class OrderBook:
             raise OrderBookGapError(
                 f"expected pu={self.last_update_id}, got pu={event.prev_final_update_id}"
             )
-        self._update_side(self.bids, event.bids)
-        self._update_side(self.asks, event.asks)
+        self._update_side(self.bids, self.bid_touched, event.bids, event.final_update_id)
+        self._update_side(self.asks, self.ask_touched, event.asks, event.final_update_id)
         self.last_update_id = event.final_update_id
         self.synced = True
         return True
@@ -117,3 +130,59 @@ class OrderBook:
         if not self.bids or not self.asks:
             return False
         return self.bids.peekitem(-1)[0] >= self.asks.peekitem(0)[0]
+
+    def checkpoint(self, symbol: str, recv_ts_ns: int, recv_mono_ns: int | None) -> BookSnapshot:
+        """The whole book restated as a snapshot at its current update id. O(L)."""
+        return BookSnapshot(
+            symbol=symbol,
+            last_update_id=self.last_update_id,
+            recv_ts_ns=recv_ts_ns,
+            bids=tuple(reversed(self.bids.items())),
+            asks=tuple(self.asks.items()),
+            recv_mono_ns=recv_mono_ns,
+        )
+
+    def compare(self, snapshot: BookSnapshot, n: int) -> "Comparison":
+        """
+        Compare the book with an independent REST snapshot on the snapshot's top n levels
+        per side. Every price between the snapshot's best and n-th level is checked, on
+        both sides, so a level the book has but the snapshot lacks is also a mismatch.
+        A price whose last update has final_update_id >= the snapshot's lastUpdateId is
+        excluded: that event may be only partly inside the snapshot.
+        Requires self.last_update_id >= snapshot.last_update_id (the book has caught up).
+        O(n + levels in range).
+        """
+        assert snapshot.last_update_id is not None
+        cutoff = snapshot.last_update_id
+        result = Comparison()
+        sides = (
+            (self.bids, self.bid_touched, sorted(snapshot.bids, reverse=True)[:n]),
+            (self.asks, self.ask_touched, sorted(snapshot.asks)[:n]),
+        )
+        for book_side, touched, snap_levels in sides:
+            if not snap_levels:
+                continue
+            snap = dict(snap_levels)
+            low, high = min(snap), max(snap)
+            prices = set(snap) | set(book_side.irange(low, high))
+            for price in sorted(prices):
+                if touched.get(price, -1) >= cutoff:
+                    result.excluded += 1
+                    continue
+                result.compared += 1
+                book_qty, snap_qty = book_side.get(price, 0), snap.get(price, 0)
+                if book_qty != snap_qty:
+                    result.mismatches += 1
+                    if len(result.examples) < 3:
+                        result.examples.append(f"{price}: book {book_qty} vs rest {snap_qty}")
+        return result
+
+
+@dataclass
+class Comparison:
+    """Outcome of OrderBook.compare."""
+
+    compared: int = 0
+    excluded: int = 0
+    mismatches: int = 0
+    examples: list[str] = field(default_factory=list)

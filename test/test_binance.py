@@ -4,11 +4,16 @@ import pytest
 
 from market_data_collector.binance import (
     MessageParseError,
+    connection_urls,
     decode_json,
     instrument_payload,
+    parse_agg_trade,
+    parse_book_ticker,
     parse_depth_update,
     parse_instrument,
+    parse_mark_price,
     parse_snapshot,
+    unwrap,
 )
 from market_data_collector.events import BookSnapshot, DepthUpdate
 from market_data_collector.instruments import Instrument, InstrumentError
@@ -168,3 +173,119 @@ def test_decode_json_returns_object():
 def test_decode_json_rejects_invalid_or_non_object(text):
     with pytest.raises(MessageParseError):
         decode_json(text)
+
+
+# --- streams added in slice 6 (payloads captured live 2026-10-26) ---
+
+BOOK_TICKER = {
+    "e": "bookTicker",
+    "u": 11928858843090,
+    "s": "BTCUSDT",
+    "ps": "BTCUSDT",
+    "b": "80695.10",
+    "B": "14.224",
+    "a": "80695.20",
+    "A": "4.014",
+    "T": 1793028263855,
+    "E": 1793028263855,
+    "st": 1,
+}
+AGG_TRADE = {
+    "e": "aggTrade",
+    "E": 1793027970483,
+    "a": 3497107515,
+    "s": "BTCUSDT",
+    "p": "80575.60",
+    "q": "0.052",
+    "nq": "0.052",
+    "f": 8206300846,
+    "l": 8206300852,
+    "T": 1793027970456,
+    "m": False,
+    "st": 1,
+}
+MARK_PRICE = {
+    "e": "markPriceUpdate",
+    "E": 1793028015007,
+    "s": "BTCUSDT",
+    "p": "80610.29757971",
+    "ap": "80610.29757971",
+    "P": "80415.37067210",
+    "i": "80633.75891304",
+    "r": "0.00010000",
+    "T": 1793030400000,
+    "st": 1,
+}
+
+
+def test_connection_urls_split_public_and_market_routes():
+    urls = connection_urls(["BTCUSDT", "ETHUSDT"], ["depth", "bbo", "trades", "funding"])
+    assert urls == {
+        "public": "wss://fstream.binance.com/public/stream?streams="
+        "btcusdt@depth@100ms/ethusdt@depth@100ms/btcusdt@bookTicker/ethusdt@bookTicker",
+        "market": "wss://fstream.binance.com/market/stream?streams="
+        "btcusdt@aggTrade/ethusdt@aggTrade/btcusdt@markPrice@1s/ethusdt@markPrice@1s",
+    }
+
+
+def test_connection_urls_only_open_needed_routes():
+    assert list(connection_urls(["BTCUSDT"], ["trades"])) == ["market"]
+
+
+def test_unwrap_routes_by_event_type_and_symbol():
+    kind, symbol, data = unwrap({"stream": "btcusdt@aggTrade", "data": AGG_TRADE})
+    assert (kind, symbol, data) == ("trades", "BTCUSDT", AGG_TRADE)
+
+
+@pytest.mark.parametrize(
+    "payload", [{"result": None, "id": 1}, {"data": {"e": "kline", "s": "BTCUSDT"}}]
+)
+def test_unwrap_rejects_unknown_messages(payload):
+    with pytest.raises(MessageParseError):
+        unwrap(payload)
+
+
+def test_book_ticker_in_ticks_and_steps():
+    tob = parse_book_ticker(BOOK_TICKER, BTC, 1, 2)
+    assert tob.bid == (806951, 14224)
+    assert tob.ask == (806952, 4014)
+    assert tob.update_id == 11928858843090
+    assert (tob.exch_event_ts_ms, tob.exch_txn_ts_ms) == (1793028263855, 1793028263855)
+
+
+def test_agg_trade_buyer_taker_is_plus_one():
+    trade = parse_agg_trade(AGG_TRADE, BTC, 1, 2)
+    assert trade.aggressor == 1  # m=False: the buyer was the taker
+    assert (trade.price_ticks, trade.qty_steps) == (805756, 52)
+    assert (trade.trade_id, trade.first_trade_id, trade.last_trade_id) == (
+        3497107515,
+        8206300846,
+        8206300852,
+    )
+
+
+def test_agg_trade_seller_taker_is_minus_one():
+    assert parse_agg_trade({**AGG_TRADE, "m": True}, BTC, 1, 2).aggressor == -1
+
+
+def test_trade_for_other_symbol_is_rejected():
+    with pytest.raises(MessageParseError):
+        parse_agg_trade({**AGG_TRADE, "s": "ETHUSDT"}, BTC, 1, 2)
+
+
+def test_mark_price_keeps_exact_decimals():
+    funding = parse_mark_price(MARK_PRICE, "BTCUSDT", 1, 2)
+    assert funding.mark_px == Decimal("80610.29757971")
+    assert funding.index_px == Decimal("80633.75891304")
+    assert funding.funding_rate == Decimal("0.00010000")
+    assert funding.next_funding_ts_ms == 1793030400000
+
+
+@pytest.mark.parametrize("bad", ["abc", "1e-30", "NaN", 1.5])
+def test_mark_price_rejects_values_not_storable_exactly(bad):
+    with pytest.raises(MessageParseError):
+        parse_mark_price({**MARK_PRICE, "p": bad}, "BTCUSDT", 1, 2)
+
+
+def test_empty_funding_rate_is_absent():
+    assert parse_mark_price({**MARK_PRICE, "r": ""}, "BTCUSDT", 1, 2).funding_rate is None

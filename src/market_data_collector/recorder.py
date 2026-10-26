@@ -1,18 +1,17 @@
 """
-Persistence off the event loop: the loop hands records to a queue, one writer thread
-compresses them and writes the files.
+Persistence off the event loop: the loop hands records and events to a queue, one writer
+thread compresses them and writes the files.
 
 Why a thread: disk writes, zstd and parquet encoding block. Done on the event loop they
 would delay message handling and receive timestamps. queue.Queue is thread-safe, and
-put_nowait never blocks the loop. The objects handed over are frozen dataclasses, so the
-two threads can share them safely.
+put_nowait never blocks the loop. The events handed over are frozen dataclasses; raw record
+dicts are never modified after they are queued, so the two threads can share them safely.
 
 Failure policy: if the writer thread fails (disk full, permissions) or falls so far behind
 that its queue fills, data is being lost. That is not retryable, so the next call from the
 loop raises WriterError and the collector stops with an error.
 """
 
-import json
 import logging
 import queue
 import threading
@@ -22,20 +21,24 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any
 
-from market_data_collector.events import BookSnapshot, DepthUpdate
-from market_data_collector.instruments import Instrument
-from market_data_collector.storage import (
-    RAW_FLUSH_EVERY_NS,
-    ParquetArchive,
-    RawArchive,
-    snapshot_columns,
-    update_columns,
+from market_data_collector.core import Record
+from market_data_collector.events import (
+    BookDelta,
+    BookSnapshot,
+    CheckResult,
+    DepthUpdate,
+    Funding,
+    Status,
+    TopOfBook,
+    Trade,
 )
+from market_data_collector.instruments import Instrument
+from market_data_collector.storage import RAW_FLUSH_EVERY_NS, RawArchive, Tables
 
 logger = logging.getLogger(__name__)
 
-WRITER_QUEUE_MAX = 200_000  # items before WriterError
-CLOSE_TIMEOUT_S = 60  # max wait for the writer thread to drain and close files
+WRITER_QUEUE_MAX = 500_000  # items before WriterError (~3 min at the busiest Binance rate)
+CLOSE_TIMEOUT_S = 120  # max wait for the writer thread to drain and close files
 
 _STOP = object()  # sentinel: tells the writer thread to finish
 
@@ -51,6 +54,7 @@ def new_run_id() -> str:
 
 class Recorder:
     """
+    Raw archive + parquet tables of one venue, written by a thread. Implements core.Sink.
     Use as a context manager: `with Recorder(...) as recorder:` starts the writer thread,
     and leaving the block drains the queue and publishes every open file.
     """
@@ -59,39 +63,49 @@ class Recorder:
         self,
         root: Path,
         venue: str,
-        symbol: str,
         run_id: str | None = None,
         max_queue: int = WRITER_QUEUE_MAX,
     ) -> None:
         self.run_id = run_id or new_run_id()
-        self._venue = venue
-        self._raw = RawArchive(root, venue, symbol, self.run_id)
-        self._parquet = ParquetArchive(root, venue, symbol, self.run_id)
+        self.venue = venue
+        self._raw = RawArchive(root, venue, self.run_id)
+        self._tables = Tables(root, venue, self.run_id)
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=max_queue)
-        self._thread = threading.Thread(target=self._run, name=f"recorder-{symbol}", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=f"recorder-{venue}", daemon=True)
         self._error: BaseException | None = None
 
     # --- called from the event loop (must never block) ---
 
-    def raw(self, kind: str, recv_ts_ns: int, recv_mono_ns: int | None, data: str) -> None:
-        """Archive one received payload as text, before any parsing."""
-        record = {
-            "kind": kind,
-            "recv_ts_ns": recv_ts_ns,
-            "recv_mono_ns": recv_mono_ns,
-            "data": data,
-        }
+    def raw(self, record: Record) -> None:
+        """Archive one record (core.py) before anything is decided from it."""
         self._put(("raw", record))
 
-    def raw_json(self, kind: str, recv_ts_ns: int, payload: dict[str, Any]) -> None:
-        """Archive a REST payload (already decoded by requests) as compact JSON text."""
-        self.raw(kind, recv_ts_ns, None, json.dumps(payload, separators=(",", ":")))
+    def depth_snapshot(self, snapshot: BookSnapshot, instrument: Instrument, book: str) -> None:
+        self._put(("depth_snapshot", snapshot, instrument, book))
 
-    def snapshot(self, snapshot: BookSnapshot, instrument: Instrument) -> None:
-        self._put(("snapshot", snapshot, instrument))
+    def depth_update(self, event: DepthUpdate, instrument: Instrument, book: str) -> None:
+        self._put(("depth_update", event, instrument, book))
 
-    def update(self, event: DepthUpdate, instrument: Instrument) -> None:
-        self._put(("update", event, instrument))
+    def depth_delta(self, delta: BookDelta, instrument: Instrument, book: str) -> None:
+        self._put(("depth_delta", delta, instrument, book))
+
+    def trade(self, trade: Trade, instrument: Instrument) -> None:
+        self._put(("trade", trade, instrument))
+
+    def top_of_book(self, tob: TopOfBook, instrument: Instrument) -> None:
+        self._put(("top_of_book", tob, instrument))
+
+    def funding(self, funding: Funding) -> None:
+        self._put(("funding", funding))
+
+    def status(self, status: Status) -> None:
+        self._put(("status", status))
+
+    def check(self, check: CheckResult) -> None:
+        self._put(("check", check))
+
+    def queue_size(self) -> int:
+        return self._queue.qsize()
 
     def _put(self, item: tuple[Any, ...]) -> None:
         if self._error is not None:
@@ -152,7 +166,7 @@ class Recorder:
             self._error = e
             logger.critical(f"Writer thread failed: {e!r}")
         finally:
-            for archive in (self._raw, self._parquet):
+            for archive in (self._raw, self._tables):
                 try:
                     archive.close()
                 except Exception as e:  # noqa: BLE001 - keep closing the other archive
@@ -160,29 +174,45 @@ class Recorder:
                     logger.critical(f"Closing {type(archive).__name__} failed: {e!r}")
 
     def _write(self, item: tuple[Any, ...]) -> None:
-        kind = item[0]
-        if kind == "raw":
-            self._raw.write(item[1])
-        elif kind == "update":
-            _, event, instrument = item
-            self._parquet.write(update_columns(event, instrument, self._venue), event.recv_ts_ns)
-        elif kind == "snapshot":
-            _, snapshot, instrument = item
-            columns = snapshot_columns(snapshot, instrument, self._venue)
-            self._parquet.write(columns, snapshot.recv_ts_ns)
+        method, *args = item
+        if method == "raw":
+            self._raw.write(args[0])
+        else:
+            getattr(self._tables, method)(*args)  # same method names as the Sink interface
 
 
 class NullRecorder:
-    """Records nothing. Default for bootstrap_and_consume when no recorder is given (tests)."""
+    """Records nothing. For tests and dry runs."""
 
-    def raw(self, kind: str, recv_ts_ns: int, recv_mono_ns: int | None, data: str) -> None:
+    venue = "null"
+    run_id = "null"
+
+    def raw(self, record: Record) -> None:
         pass
 
-    def raw_json(self, kind: str, recv_ts_ns: int, payload: dict[str, Any]) -> None:
+    def depth_snapshot(self, snapshot: BookSnapshot, instrument: Instrument, book: str) -> None:
         pass
 
-    def snapshot(self, snapshot: BookSnapshot, instrument: Instrument) -> None:
+    def depth_update(self, event: DepthUpdate, instrument: Instrument, book: str) -> None:
         pass
 
-    def update(self, event: DepthUpdate, instrument: Instrument) -> None:
+    def depth_delta(self, delta: BookDelta, instrument: Instrument, book: str) -> None:
         pass
+
+    def trade(self, trade: Trade, instrument: Instrument) -> None:
+        pass
+
+    def top_of_book(self, tob: TopOfBook, instrument: Instrument) -> None:
+        pass
+
+    def funding(self, funding: Funding) -> None:
+        pass
+
+    def status(self, status: Status) -> None:
+        pass
+
+    def check(self, check: CheckResult) -> None:
+        pass
+
+    def queue_size(self) -> int:
+        return 0
