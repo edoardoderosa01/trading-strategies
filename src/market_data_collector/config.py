@@ -18,6 +18,10 @@ BINANCE_INFO_URL = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 SNAPSHOT_LIMIT = 1000  # REST snapshot depth per side; 1000 is the endpoint maximum (weight 20)
 CHECK_LIMIT = 20  # REST-consistency check snapshot depth (weight 2)
 
+# Hyperliquid.
+HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
+HYPERLIQUID_WS_URL = "wss://api.hyperliquid.xyz/ws"
+
 
 def setup_logging(log_file: Path | None = None) -> None:
     """

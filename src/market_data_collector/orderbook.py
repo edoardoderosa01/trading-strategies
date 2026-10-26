@@ -186,3 +186,32 @@ class Comparison:
     excluded: int = 0
     mismatches: int = 0
     examples: list[str] = field(default_factory=list)
+
+
+def _side_diff(
+    old: tuple[Level, ...],
+    old_orders: tuple[int, ...] | None,
+    new: tuple[Level, ...],
+    new_orders: tuple[int, ...] | None,
+    descending: bool,
+) -> tuple[tuple[Level, ...], tuple[int, ...]]:
+    before = {p: (q, n) for (p, q), n in zip(old, old_orders or [0] * len(old), strict=True)}
+    after = {p: (q, n) for (p, q), n in zip(new, new_orders or [0] * len(new), strict=True)}
+    changed = [(p, qn) for p, qn in after.items() if before.get(p) != qn]
+    changed += [(p, (0, 0)) for p in before.keys() - after.keys()]
+    changed.sort(reverse=descending)
+    return tuple((p, q) for p, (q, _) in changed), tuple(n for _, (_, n) in changed)
+
+
+def diff_snapshots(
+    old: BookSnapshot, new: BookSnapshot
+) -> tuple[tuple[Level, ...], tuple[Level, ...], tuple[int, ...], tuple[int, ...]]:
+    """
+    Levels that changed between two consecutive snapshots of a snapshot-only feed:
+    (bids, asks, bid_orders, ask_orders), each side best first. A level present before and
+    absent now is reported with quantity 0 and 0 orders. Applying the result to `old`
+    gives `new`. O(L) for L visible levels.
+    """
+    bids, bid_orders = _side_diff(old.bids, old.bid_orders, new.bids, new.bid_orders, True)
+    asks, ask_orders = _side_diff(old.asks, old.ask_orders, new.asks, new.ask_orders, False)
+    return bids, asks, bid_orders, ask_orders

@@ -8,7 +8,11 @@ from typing import Any
 
 import requests
 
-from market_data_collector.config import BINANCE_DEPTH_URL, BINANCE_INFO_URL
+from market_data_collector.config import (
+    BINANCE_DEPTH_URL,
+    BINANCE_INFO_URL,
+    HYPERLIQUID_INFO_URL,
+)
 
 REST_TIMEOUT = 10  # seconds: max wait to connect, and max wait between bytes
 
@@ -54,3 +58,11 @@ def get_exchange_info() -> dict[str, Any]:
         return payload
     except (requests.RequestException, ValueError) as e:
         raise ExchangeInfoError(f"Exchange info fetch failed: {e!r}") from e
+
+
+def post_hyperliquid_info(body: dict[str, Any]) -> Any:
+    """POST a request to the Hyperliquid info endpoint, e.g. {"type": "meta"}."""
+    try:
+        return _json(requests.post(HYPERLIQUID_INFO_URL, json=body, timeout=REST_TIMEOUT))
+    except (requests.RequestException, ValueError) as e:
+        raise RestError(f"Hyperliquid info {body} failed: {e!r}") from e

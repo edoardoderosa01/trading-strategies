@@ -13,11 +13,16 @@ An adapter provides:
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from market_data_collector import binance
+from market_data_collector import binance, hyperliquid
 from market_data_collector.binance_core import BinanceCore
-from market_data_collector.config import CHECK_LIMIT, SNAPSHOT_LIMIT
+from market_data_collector.config import CHECK_LIMIT, HYPERLIQUID_WS_URL, SNAPSHOT_LIMIT
 from market_data_collector.core import Request, Sink, VenueCore
-from market_data_collector.rest_client import get_exchange_info, get_snapshot
+from market_data_collector.hyperliquid_core import HyperliquidCore
+from market_data_collector.rest_client import (
+    get_exchange_info,
+    get_snapshot,
+    post_hyperliquid_info,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,4 +69,34 @@ class BinanceAdapter:
         return BinanceCore(symbols, sink)
 
 
-ADAPTERS: dict[str, VenueAdapter] = {"binance_usdm": BinanceAdapter()}
+class HyperliquidAdapter:
+    """
+    Hyperliquid perps: two connections (l2Book slow + everything else on "main", l2Book fast
+    on "fast"), application-level ping, instrument from info "meta". No REST snapshots: every
+    book message is already a snapshot.
+    """
+
+    name = "hyperliquid"
+    default_symbols = ("BTC", "ETH")
+    stream_kinds = ("depth", "bbo", "trades", "funding")
+
+    def connections(self, symbols: list[str], kinds: list[str]) -> list[Connection]:
+        return [
+            Connection(name, HYPERLIQUID_WS_URL, subs, keepalive=hyperliquid.KEEPALIVE)
+            for name, subs in hyperliquid.subscriptions(symbols, kinds).items()
+        ]
+
+    def fetch(self, request: Request) -> Any:
+        if request.kind == "instrument":
+            meta = post_hyperliquid_info({"type": "meta"})
+            return hyperliquid.instrument_payload(meta, request.symbol)
+        raise ValueError(f"unknown request kind {request.kind!r}")
+
+    def new_core(self, symbols: list[str], sink: Sink) -> VenueCore:
+        return HyperliquidCore(symbols, sink)
+
+
+ADAPTERS: dict[str, VenueAdapter] = {
+    "binance_usdm": BinanceAdapter(),
+    "hyperliquid": HyperliquidAdapter(),
+}
