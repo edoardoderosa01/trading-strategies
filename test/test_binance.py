@@ -4,6 +4,8 @@ import pytest
 
 from market_data_collector.binance import (
     MessageParseError,
+    decode_json,
+    instrument_payload,
     parse_depth_update,
     parse_instrument,
     parse_snapshot,
@@ -109,6 +111,8 @@ def test_snapshot_is_translated_exactly():
         recv_ts_ns=333,
         bids=((812800, 2000),),
         asks=(),
+        exch_event_ts_ms=1,
+        exch_txn_ts_ms=1,
     )
 
 
@@ -144,3 +148,23 @@ def test_parse_missing_lot_size_raises():
     filters = [{"filterType": "PRICE_FILTER", "tickSize": "0.10"}]
     with pytest.raises(InstrumentError):
         parse_instrument({"symbols": [symbol_info(filters=filters)]}, "BTCUSDT")
+
+
+def test_instrument_payload_keeps_only_the_symbol():
+    info = {"symbols": [symbol_info("ETHUSDT"), symbol_info("BTCUSDT")]}
+    payload = instrument_payload(info, "BTCUSDT")
+    assert payload == {"symbols": [symbol_info("BTCUSDT")]}
+    assert parse_instrument(payload, "BTCUSDT") == BTC
+
+
+# --- JSON decoding ---
+
+
+def test_decode_json_returns_object():
+    assert decode_json('{"e": "depthUpdate"}') == {"e": "depthUpdate"}
+
+
+@pytest.mark.parametrize("text", ["not json", '{"e": ', "[1, 2]", ""])
+def test_decode_json_rejects_invalid_or_non_object(text):
+    with pytest.raises(MessageParseError):
+        decode_json(text)

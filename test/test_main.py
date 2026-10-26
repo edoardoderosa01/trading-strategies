@@ -1,4 +1,7 @@
 import asyncio
+import json
+import os
+import signal
 from decimal import Decimal
 from importlib.metadata import entry_points
 
@@ -8,6 +11,7 @@ from market_data_collector import main as m
 from market_data_collector.events import BookSnapshot, DepthUpdate
 from market_data_collector.instruments import Instrument, InstrumentError
 from market_data_collector.orderbook import CrossedBookError, OrderBook, OrderBookGapError
+from market_data_collector.recorder import WriterError
 from market_data_collector.rest_client import ExchangeInfoError, SnapshotError
 from market_data_collector.websocket_client import (
     QueueOverflowError,
@@ -29,9 +33,10 @@ FAKE_EXCHANGE_INFO = {
 
 
 @pytest.fixture(autouse=True)
-def fake_exchange_info(monkeypatch):
-    """Keep every test in this file off the network."""
+def fake_exchange_info(monkeypatch, tmp_path):
+    """Keep every test in this file off the network, and its files in a temporary directory."""
     monkeypatch.setattr(m, "get_exchange_info", lambda: FAKE_EXCHANGE_INFO)
+    monkeypatch.setattr(m, "DATA_DIR", tmp_path)
 
 
 def test_reader_failure_surface_as_stream_closed(monkeypatch):
@@ -103,7 +108,7 @@ def test_backoff_grows_then_resets_after_live(monkeypatch):
         (False, StopLoop("end of test")),
     ]
 
-    async def fake_bootstrap(symbol, speed, n_events, live):
+    async def fake_bootstrap(symbol, speed, n_events, live, recorder):
         went_live, error = script.pop(0)
         if went_live:
             live.set()
@@ -127,7 +132,7 @@ def test_backoff_grows_then_resets_after_live(monkeypatch):
 def make_reader(events):
     async def fake_reader(url, queue):
         for event in events:
-            queue.put_nowait((0, 0, event))
+            queue.put_nowait((0, 0, json.dumps(event)))
         await asyncio.sleep(3600)
 
     return fake_reader
@@ -186,7 +191,7 @@ def test_empty_side_does_not_crash_cross_check(monkeypatch):
 
 
 def test_crossed_book_stops_main_without_retry(monkeypatch):
-    async def fake_bootstrap(symbol, speed, n_events, live):
+    async def fake_bootstrap(symbol, speed, n_events, live, recorder):
         raise CrossedBookError("bad book")
 
     sleeps = []
@@ -274,7 +279,7 @@ def test_console_script_points_to_run():
 def test_instrument_errors_are_retried(monkeypatch, error):
     script = iter([error, StopLoop("end of test")])
 
-    async def fake_bootstrap(symbol, speed, n_events, live):
+    async def fake_bootstrap(symbol, speed, n_events, live, recorder):
         raise next(script)
 
     sleeps = []
@@ -322,3 +327,36 @@ def test_heartbeat_line_shows_top_of_book_in_exchange_units():
     assert "ask 81280.30 x 1.500" in line
     assert "spread 2 ticks" in line
     assert "recv-exch 250 ms" in line
+
+
+def test_writer_error_is_fatal_not_retried(monkeypatch):
+    async def fake_bootstrap(symbol, speed, n_events, live, recorder):
+        raise WriterError("disk full")
+
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(m, "bootstrap_and_consume", fake_bootstrap)
+    monkeypatch.setattr(m.asyncio, "sleep", fake_sleep)
+
+    with pytest.raises(WriterError):
+        asyncio.run(m.main())
+
+    assert sleeps == []
+
+
+def test_sigterm_closes_files_cleanly(monkeypatch, tmp_path):
+    async def recording_bootstrap(symbol, speed, n_events, live, recorder):
+        recorder.raw("depth", 1_000, 0, "{}")
+        os.kill(os.getpid(), signal.SIGTERM)  # what systemd sends on stop
+        await asyncio.Event().wait()  # would run forever without the signal
+
+    monkeypatch.setattr(m, "bootstrap_and_consume", recording_bootstrap)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(m.main(data_dir=tmp_path))
+
+    assert list(tmp_path.rglob("*.jsonl.zst"))  # published under its final name
+    assert not list(tmp_path.rglob("*.part"))

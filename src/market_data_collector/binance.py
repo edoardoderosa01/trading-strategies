@@ -1,12 +1,11 @@
 """
 Translate Binance USDⓈ-M futures messages into the internal types.
 
-This is the only module that knows Binance's formats: exchangeInfo filters, the REST depth
-snapshot, and diff-depth field names (e, s, U, u, pu, b, a, ...). Formats verified against
-the official docs and live endpoints on 2026-10-13/16 (spec section 4.1); re-verify before
-changing them.
+This is the module that knows Binance's formats: exchangeInfo filters, the REST depth
+snapshot, and diff-depth field names (e, s, U, u, pu, b, a, ...).
 """
 
+import json
 from decimal import Decimal
 from typing import Any
 
@@ -18,16 +17,37 @@ class MessageParseError(Exception):
     """Binance sent a message with an unexpected shape or content"""
 
 
-def parse_instrument(exchange_info: dict[str, Any], symbol: str) -> Instrument:
+def decode_json(text: str) -> dict[str, Any]:
     """
-    Build an Instrument from a /fapi/v1/exchangeInfo response (all symbols, ~1 MB).
-    Uses PRICE_FILTER.tickSize and LOT_SIZE.stepSize; pricePrecision is a display field
-    and does not match the price grid (BTCUSDT: precision 2, tick 0.10). O(symbols).
+    Decode one message's JSON text. Raise MessageParseError if it is not a JSON object.
+    """
+    try:
+        payload = json.loads(text)
+    except ValueError as e:  # json.JSONDecodeError is a ValueError
+        raise MessageParseError(f"invalid JSON: {e}") from e
+    if not isinstance(payload, dict):
+        raise MessageParseError(f"expected a JSON object, got {type(payload).__name__}")
+    return payload
+
+
+def instrument_payload(exchange_info: dict[str, Any], symbol: str) -> dict[str, Any]:
+    """
+    Reduce a full /fapi/v1/exchangeInfo response (all symbols, ~1 MB) to {"symbols": [entry]}
+    for one symbol. This small payload is what the raw archive stores and what
+    parse_instrument reads, live and in replay. O(symbols).
     """
     info = next((s for s in exchange_info["symbols"] if s["symbol"] == symbol), None)
     if info is None:
         raise InstrumentError(f"symbol {symbol} not found in exchangeInfo")
-    # Filters are a list of dicts; index them by type because the order is not guaranteed.
+    return {"symbols": [info]}
+
+
+def parse_instrument(exchange_info: dict[str, Any], symbol: str) -> Instrument:
+    """
+    Build an Instrument from an exchangeInfo response (full, or reduced by instrument_payload).
+    Uses PRICE_FILTER.tickSize and LOT_SIZE.stepSize.
+    """
+    info = instrument_payload(exchange_info, symbol)["symbols"][0]
     filters = {f["filterType"]: f for f in info["filters"]}
     try:
         tick_size = Decimal(filters["PRICE_FILTER"]["tickSize"])
@@ -89,6 +109,8 @@ def parse_snapshot(raw: dict[str, Any], instrument: Instrument, recv_ts_ns: int)
             recv_ts_ns=recv_ts_ns,
             bids=_levels(raw["bids"], instrument),
             asks=_levels(raw["asks"], instrument),
+            exch_event_ts_ms=raw.get("E"),
+            exch_txn_ts_ms=raw.get("T"),
         )
     except (KeyError, TypeError, ValueError) as e:
         raise MessageParseError(f"malformed snapshot: {e!r}") from e

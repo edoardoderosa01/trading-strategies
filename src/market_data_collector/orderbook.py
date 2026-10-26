@@ -104,15 +104,14 @@ class OrderBook:
         O(log L + n).
         """
         if n <= 0:
-            return [], []  # guard: items()[-0:] would return the whole side
+            return [], []
         bids = list(reversed(self.bids.items()[-n:]))
         asks = list(self.asks.items()[:n])
         return bids, asks
 
     def is_crossed(self) -> bool:
         """
-        True if best bid >= best ask. One venue's matching engine never leaves resting bids
-        at or above the best ask (it would trade them), so this means our book is wrong.
+        True if best bid >= best ask (i.e., book is wrong).
         Locked (equal) counts as crossed for the same reason. O(1).
         """
         if not self.bids or not self.asks:

@@ -2,30 +2,39 @@
 Collector entry point: supervisor loop plus the bootstrap/consume pipeline for one symbol.
 
 Pipeline (one attempt, bootstrap_and_consume):
-    reader task --(recv_ts_ns, recv_mono_ns, raw)--> bounded queue --> next_event (parse)
-    --> DepthUpdate --> OrderBook.apply_update --> is_crossed check --> heartbeat log
+    reader task --(recv_ts_ns, recv_mono_ns, text)--> bounded queue --> next_event
+    next_event: archive the raw text, then parse it into a DepthUpdate
+    BookSession: apply to the book, crossed check, record the applied event --> heartbeat log
+    Recorder: hands raw records and applied events to a writer thread (raw archive + parquet)
 
 Supervisor (main): every recoverable error ends the attempt; main waits with exponential
 backoff plus jitter, then starts a fresh attempt (new connection, new snapshot). The backoff
-resets once an attempt has gone live. CrossedBookError is a logic bug: log and exit non-zero.
+resets once an attempt has gone live. CrossedBookError (a logic bug) and WriterError (data
+would be lost) are fatal: log and exit non-zero. SIGTERM/SIGINT stop it cleanly: the recorder
+drains its queue and publishes every open file before the process exits.
 """
 
 import asyncio
 import logging
 import random
+import signal
 import time
-from typing import Any
+from pathlib import Path
 
 from market_data_collector.binance import (
     MessageParseError,
+    decode_json,
+    instrument_payload,
     parse_depth_update,
     parse_instrument,
     parse_snapshot,
 )
 from market_data_collector.config import (
+    DATA_DIR,
     LIMIT,
     SPEED,
     SYMBOL,
+    VENUE,
     build_ws_url,
     setup_logging,
 )
@@ -36,12 +45,14 @@ from market_data_collector.orderbook import (
     OrderBook,
     OrderBookError,
 )
+from market_data_collector.recorder import NullRecorder, Recorder, WriterError
 from market_data_collector.rest_client import (
     ExchangeInfoError,
     SnapshotError,
     get_exchange_info,
     get_snapshot,
 )
+from market_data_collector.session import BookSession, snapshot_is_aligned
 from market_data_collector.websocket_client import (
     StreamClosedError,
     StreamError,
@@ -69,11 +80,9 @@ RETRYABLE_ERRORS = (
 )
 
 
-async def next_message(
-    queue: asyncio.Queue, reader_task: asyncio.Task
-) -> tuple[int, int, dict[str, Any]]:
+async def next_message(queue: asyncio.Queue, reader_task: asyncio.Task) -> tuple[int, int, str]:
     """
-    Return the next buffered (recv_ts_ns, recv_mono_ns, raw_message).
+    Return the next buffered (recv_ts_ns, recv_mono_ns, message_text).
     Waits for whichever happens first: a message, the reader ending, or QUEUE_TIMEOUT.
     Raise the reader's StreamError (e.g. QueueOverflowError), StreamClosedError if the reader
     ended otherwise, or StreamStaleError if the connection is open but silent.
@@ -97,24 +106,34 @@ async def next_message(
 
 
 async def next_event(
-    queue: asyncio.Queue, reader_task: asyncio.Task, instrument: Instrument
+    queue: asyncio.Queue,
+    reader_task: asyncio.Task,
+    instrument: Instrument,
+    recorder: Recorder | NullRecorder,
 ) -> DepthUpdate:
     """
-    Return the next buffered message, translated into a DepthUpdate.
+    Return the next buffered message, translated into a DepthUpdate. The text is archived
+    before parsing, so a message that fails to parse is still in the raw archive.
     """
-    recv_ts_ns, recv_mono_ns, raw = await next_message(queue, reader_task)
-    return parse_depth_update(raw, instrument, recv_ts_ns, recv_mono_ns)
+    recv_ts_ns, recv_mono_ns, text = await next_message(queue, reader_task)
+    recorder.raw("depth", recv_ts_ns, recv_mono_ns, text)
+    return parse_depth_update(decode_json(text), instrument, recv_ts_ns, recv_mono_ns)
 
 
-async def fetch_aligned_snapshot(instrument: Instrument, first_update_id: int) -> BookSnapshot:
+async def fetch_aligned_snapshot(
+    instrument: Instrument, first_update_id: int, recorder: Recorder | NullRecorder
+) -> BookSnapshot:
     """
     Fetch a REST snapshot that is not older than the first buffered event.
     Only the snapshot is re-fetched; the WebSocket keeps buffering meanwhile.
+    Every fetched snapshot is archived, aligned or not, so replay sees what the live run saw.
     """
     for attempt in range(1, SNAPSHOT_MAX_TRIES + 1):
         raw = await asyncio.to_thread(get_snapshot, instrument.symbol, LIMIT)
-        snapshot = parse_snapshot(raw, instrument, recv_ts_ns=time.time_ns())
-        if snapshot.last_update_id >= first_update_id:
+        recv_ts_ns = time.time_ns()
+        recorder.raw_json("snapshot", recv_ts_ns, raw)
+        snapshot = parse_snapshot(raw, instrument, recv_ts_ns)
+        if snapshot_is_aligned(snapshot, first_update_id):
             return snapshot
         logger.info(
             f"Snapshot {snapshot.last_update_id} older than first event "
@@ -156,48 +175,46 @@ async def bootstrap_and_consume(
     speed: int = SPEED,
     n_events: int | None = None,
     live: asyncio.Event | None = None,
+    recorder: Recorder | NullRecorder | None = None,
 ) -> None:
     """
     One attempt: connect, buffer, align a snapshot, then apply events until an error.
-    Sets `live` once the first event is applied (the supervisor uses it to reset backoff).
-    n_events stops it early (tests only).
+    Sets 'live' once the first event is applied (the supervisor uses it to reset backoff).
+    Without a recorder nothing is persisted. n_events stops it early (tests only).
     """
+    recorder = recorder or NullRecorder()
     queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAXSIZE)
     # The reader starts first, so events are buffered while instrument and snapshot load.
     reader_task = asyncio.create_task(connect_to_websocket(build_ws_url(symbol, speed), queue))
 
     try:
         exchange_info = await asyncio.to_thread(get_exchange_info)
-        instrument = parse_instrument(exchange_info, symbol)
+        payload = instrument_payload(exchange_info, symbol)
+        # The instrument record marks the start of an attempt in the raw archive.
+        recorder.raw_json("instrument", time.time_ns(), payload)
+        instrument = parse_instrument(payload, symbol)
         logger.info(
             f"Instrument {instrument.symbol}: "
             f"tick_size={instrument.tick_size}, step_size={instrument.step_size}"
         )
-        event = await next_event(queue, reader_task, instrument)
-        snapshot = await fetch_aligned_snapshot(instrument, event.first_update_id)
+        event = await next_event(queue, reader_task, instrument, recorder)
+        snapshot = await fetch_aligned_snapshot(instrument, event.first_update_id, recorder)
         logger.info(f"Snapshot fetched, lastUpdateId={snapshot.last_update_id}")
 
-        book = OrderBook()
-        book.load_snapshot(snapshot)
-        processed = 0
+        session = BookSession(instrument, recorder)
+        session.load_snapshot(snapshot)
         next_heartbeat_ns = 0  # first heartbeat on the first applied event
 
         while True:
-            if book.apply_update(event):
-                if book.is_crossed():
-                    raise CrossedBookError(
-                        f"best bid {book.best_bid()} >= best ask {book.best_ask()} "
-                        f"after update u={event.final_update_id}"
-                    )
-                if processed == 0 and live is not None:
+            if session.apply(event):
+                if session.applied == 1 and live is not None:
                     live.set()
-                processed += 1
                 if event.recv_mono_ns >= next_heartbeat_ns:
-                    logger.info(heartbeat_line(book, instrument, event, processed))
+                    logger.info(heartbeat_line(session.book, instrument, event, session.applied))
                     next_heartbeat_ns = event.recv_mono_ns + HEARTBEAT_EVERY_NS
-                if n_events is not None and processed >= n_events:
+                if n_events is not None and session.applied >= n_events:
                     return
-            event = await next_event(queue, reader_task, instrument)
+            event = await next_event(queue, reader_task, instrument, recorder)
     finally:
         reader_task.cancel()
         try:
@@ -208,36 +225,53 @@ async def bootstrap_and_consume(
             logger.debug(f"Reader task ended with {e!r}")
 
 
-async def main(symbol: str = SYMBOL, speed: int = SPEED, n_events: int | None = None) -> None:
+async def main(
+    symbol: str = SYMBOL,
+    speed: int = SPEED,
+    n_events: int | None = None,
+    data_dir: Path | None = None,
+) -> None:
     """
     Supervisor: run attempts forever, retrying recoverable errors with backoff and jitter.
+    Persists everything under data_dir (default DATA_DIR) through one Recorder per process.
     """
-    attempts = 0  # consecutive attempts that never went live
-    while True:
-        live = asyncio.Event()
-        try:
-            await bootstrap_and_consume(symbol, speed, n_events, live=live)
-        except CrossedBookError as e:
-            logger.critical(f"{type(e).__name__}: {e}, logic error, stopping")
-            raise
-        except RETRYABLE_ERRORS as e:
-            if live.is_set():
-                attempts = 0
-            attempts += 1
-            # Jitter (x0.5-1.5) spreads reconnects so many clients don't retry in lockstep.
-            backoff = min(2**attempts, MAX_BACKOFF) * random.uniform(0.5, 1.5)
-            logger.warning(
-                f"{type(e).__name__}: {e} (cause: {e.__cause__!r}), retrying in {backoff:.1f}s"
-            )
-            await asyncio.sleep(backoff)
+    data_dir = data_dir or DATA_DIR
+    main_task = asyncio.current_task()
+    if main_task is not None:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main_task.cancel)
+
+    with Recorder(data_dir, VENUE, symbol) as recorder:
+        logger.info(f"Recording to {data_dir} (run {recorder.run_id})")
+        attempts = 0  # consecutive attempts that never went live
+        while True:
+            live = asyncio.Event()
+            try:
+                await bootstrap_and_consume(symbol, speed, n_events, live=live, recorder=recorder)
+            except (CrossedBookError, WriterError) as e:
+                logger.critical(f"{type(e).__name__}: {e}, stopping")
+                raise
+            except RETRYABLE_ERRORS as e:
+                if live.is_set():
+                    attempts = 0
+                attempts += 1
+                # Jitter (x0.5-1.5) spreads reconnects so many clients don't retry in lockstep.
+                backoff = min(2**attempts, MAX_BACKOFF) * random.uniform(0.5, 1.5)
+                logger.warning(
+                    f"{type(e).__name__}: {e} (cause: {e.__cause__!r}), retrying in {backoff:.1f}s"
+                )
+                await asyncio.sleep(backoff)
 
 
 def run() -> None:
     """
-    Console-script entry point (`uv run market-data-collector`).
+    Console-script entry point.
+    A stop signal is a normal shutdown (exit code 0); fatal errors still exit non-zero.
     """
     setup_logging()
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logger.info("Stopped by signal, files closed")
 
 
 if __name__ == "__main__":

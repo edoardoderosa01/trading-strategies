@@ -45,3 +45,5 @@ class BookSnapshot:
     recv_ts_ns: int  # when the REST response reached us
     bids: tuple[Level, ...]
     asks: tuple[Level, ...]
+    exch_event_ts_ms: int | None = None  # Binance E (message output time), if present
+    exch_txn_ts_ms: int | None = None  # Binance T (transaction time), if present

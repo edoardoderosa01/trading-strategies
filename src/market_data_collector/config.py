@@ -9,12 +9,15 @@ import logging
 import time
 from pathlib import Path
 
+VENUE = "binance_usdm"  # used in data paths and the parquet venue column
 SYMBOL = "BTCUSDT"
 LIMIT = 1000  # REST snapshot depth per side; 1000 is the endpoint maximum (weight 20)
 SPEED = 100  # diff-depth update speed, ms
 
 REST_URL = "https://fapi.binance.com/fapi/v1/depth"
 INFO_URL = "https://fapi.binance.com/fapi/v1/exchangeInfo"
+
+DATA_DIR = Path("data")
 
 
 def build_ws_url(symbol: str = SYMBOL, speed: int = SPEED) -> str:

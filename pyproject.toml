@@ -9,10 +9,12 @@ dependencies = [
     "requests>=2.34.2",
     "sortedcontainers>=2.4.0",
     "websockets>=17.1",
+    "zstandard>=0.25.0",
 ]
 
 [project.scripts]
 market-data-collector = "market_data_collector.main:run"
+market-data-replay = "market_data_collector.replay:cli"
 
 [build-system]
 requires = ["uv_build>=0.12.15,<0.13.0"]
