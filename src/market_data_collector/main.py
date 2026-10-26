@@ -28,16 +28,18 @@ import logging
 import random
 import signal
 import time
-from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 from market_data_collector.config import DATA_DIR, setup_logging
 from market_data_collector.core import Record, Request, VenueCore, compact_json, make_record
 from market_data_collector.instruments import InstrumentError
+from market_data_collector.metrics import Heartbeat
 from market_data_collector.orderbook import CrossedBookError
 from market_data_collector.parsing import MessageParseError
 from market_data_collector.recorder import NullRecorder, Recorder, WriterError
 from market_data_collector.rest_client import RestError
+from market_data_collector.storage import unfinished_files
 from market_data_collector.venues import ADAPTERS, VenueAdapter
 from market_data_collector.websocket_client import (
     StreamClosedError,
@@ -51,7 +53,7 @@ QUEUE_MAXSIZE = 50_000  # buffered records (~35 s at Binance's busiest ~1,500 ms
 STALE_AFTER_S = 10  # seconds without any message on a connection before it is stale
 MAX_BACKOFF = 60  # seconds, cap of the exponential backoff
 SNAPSHOT_RETRY_DELAY = 1  # seconds before re-fetching a snapshot that was too old
-HEARTBEAT_EVERY_S = 60  # one status log block per minute
+HEARTBEAT_EVERY_S = 60  # one metrics block per minute
 CHECK_EVERY_S = 300  # mean interval between REST-consistency checks (jittered)
 
 # Errors that end a connection attempt and are retried with backoff.
@@ -153,45 +155,41 @@ async def next_record(queue: asyncio.Queue[Record], readers: set[asyncio.Task[No
     raise AssertionError("unreachable: asyncio.wait returned nothing done")
 
 
-class Heartbeat:
-    """Per-minute log block: message rates per (symbol, stream), queues, book states."""
+@dataclass(frozen=True, slots=True)
+class RunOptions:
+    """What one venue process collects, and how."""
 
-    def __init__(self, core: VenueCore) -> None:
-        self._core = core
-        self._last_counts: Counter[tuple[str, str]] = Counter()
-        self._last_mono = time.monotonic()
+    symbols: list[str]
+    kinds: list[str]
+    data_dir: Path
+    check_every_s: float = CHECK_EVERY_S
+    n_records: int | None = None  # stop after this many records (tests only)
 
-    def lines(self, queue_size: int, writer_queue: int) -> list[str]:
-        now = time.monotonic()
-        elapsed = max(now - self._last_mono, 1e-9)
-        counts = Counter(self._core.counts)
-        rates = ", ".join(
-            f"{symbol} {kind} {(n - self._last_counts[(symbol, kind)]) / elapsed:.1f}/s"
-            for (symbol, kind), n in sorted(counts.items())
-        )
-        self._last_counts, self._last_mono = counts, now
-        return [
-            f"rates: {rates or 'none'}; queue {queue_size}, writer queue {writer_queue}",
-            *self._core.summary(),
-        ]
+
+async def heartbeat_loop(
+    heartbeat: Heartbeat, queue: asyncio.Queue[Record], recorder: Sink
+) -> None:
+    """Log the metrics block every HEARTBEAT_EVERY_S, beside the consumer loop."""
+    while True:
+        await asyncio.sleep(HEARTBEAT_EVERY_S)
+        for line in await heartbeat.lines(queue.qsize(), recorder.queue_size()):
+            logger.info(line)
+
+
+async def check_loop(core: VenueCore, fetcher: Fetcher, every_s: float) -> None:
+    """Request REST-consistency checks at jittered intervals (mean every_s)."""
+    while True:
+        await asyncio.sleep(every_s * random.uniform(0.5, 1.5))
+        fetcher.submit(core.check_requests())
 
 
 async def run_connections(
-    adapter: VenueAdapter,
-    core: VenueCore,
-    recorder: Sink,
-    symbols: list[str],
-    kinds: list[str],
-    n_records: int | None = None,
-    check_every_s: float = CHECK_EVERY_S,
+    adapter: VenueAdapter, core: VenueCore, recorder: Sink, options: RunOptions
 ) -> None:
-    """
-    One connection attempt: open every connection, then consume records until an error.
-    n_records stops it early after that many records (tests only).
-    """
+    """One connection attempt: open every connection, then consume records until an error."""
     queue: asyncio.Queue[Record] = asyncio.Queue(maxsize=QUEUE_MAXSIZE)
     fetcher = Fetcher(adapter, queue)
-    connections = adapter.connections(symbols, kinds)
+    connections = adapter.connections(options.symbols, options.kinds)
     urls = compact_json({c.name: c.url for c in connections})
     fetcher.submit(handle(make_record("connect", time.time_ns(), None, urls), core, recorder))
     readers = {
@@ -203,27 +201,20 @@ async def run_connections(
         )
         for c in connections
     }
-    heartbeat = Heartbeat(core)
-    next_heartbeat = time.monotonic() + HEARTBEAT_EVERY_S
-    next_check = time.monotonic() + check_every_s * random.uniform(0.5, 1.5)
+    timers = [
+        asyncio.create_task(heartbeat_loop(Heartbeat(core, options.data_dir), queue, recorder)),
+        asyncio.create_task(check_loop(core, fetcher, options.check_every_s)),
+    ]
     handled = 0
     try:
-        while n_records is None or handled < n_records:
+        while options.n_records is None or handled < options.n_records:
             record = await next_record(queue, readers)
             fetcher.submit(handle(record, core, recorder))
             handled += 1
-            now = time.monotonic()
-            if now >= next_heartbeat:
-                for line in heartbeat.lines(queue.qsize(), recorder.queue_size()):
-                    logger.info(line)
-                next_heartbeat = now + HEARTBEAT_EVERY_S
-            if now >= next_check:
-                fetcher.submit(core.check_requests())
-                next_check = now + check_every_s * random.uniform(0.5, 1.5)
     finally:
-        for reader in readers:
-            reader.cancel()
-        await asyncio.gather(*readers, return_exceptions=True)
+        for task in [*readers, *timers]:
+            task.cancel()
+        await asyncio.gather(*readers, *timers, return_exceptions=True)
         await fetcher.cancel_all()
 
 
@@ -240,17 +231,35 @@ async def main(
     Persists everything under data_dir (default DATA_DIR) through one Recorder per process.
     """
     adapter = ADAPTERS[venue]
-    symbols = symbols or list(adapter.default_symbols)
-    kinds = kinds or list(adapter.stream_kinds)
-    data_dir = data_dir or DATA_DIR
+    options = RunOptions(
+        symbols=symbols or list(adapter.default_symbols),
+        kinds=kinds or list(adapter.stream_kinds),
+        data_dir=data_dir or DATA_DIR,
+        check_every_s=check_every_s,
+        n_records=n_records,
+    )
     main_task = asyncio.current_task()
     if main_task is not None:
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main_task.cancel)
 
-    with Recorder(data_dir, venue) as recorder:
-        logger.info(f"{venue} {symbols} {kinds}: recording to {data_dir} (run {recorder.run_id})")
-        core = adapter.new_core(symbols, recorder)
-        start = {"venue": venue, "symbols": symbols, "streams": kinds, "run_id": recorder.run_id}
+    leftovers = unfinished_files(options.data_dir)
+    if leftovers:
+        logger.warning(
+            f"{len(leftovers)} unfinished files from a killed run (e.g. {leftovers[0]}): raw "
+            f".part files are readable; rebuild parquet with market-data-replay"
+        )
+    with Recorder(options.data_dir, venue) as recorder:
+        logger.info(
+            f"{venue} {options.symbols} {options.kinds}: recording to {options.data_dir} "
+            f"(run {recorder.run_id})"
+        )
+        core = adapter.new_core(options.symbols, recorder)
+        start = {
+            "venue": venue,
+            "symbols": options.symbols,
+            "streams": options.kinds,
+            "run_id": recorder.run_id,
+        }
         handle(make_record("start", time.time_ns(), None, compact_json(start)), core, recorder)
 
         def disconnect(reason: str) -> None:
@@ -259,9 +268,7 @@ async def main(
         failures = 0  # consecutive connection attempts without a live book
         while True:
             try:
-                await run_connections(
-                    adapter, core, recorder, symbols, kinds, n_records, check_every_s
-                )
+                await run_connections(adapter, core, recorder, options)
                 disconnect("stopped")
                 return
             except asyncio.CancelledError:

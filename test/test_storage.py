@@ -149,3 +149,10 @@ def test_parquet_hour_without_rows_creates_no_file(tmp_path):
     archive = storage.ParquetArchive(tmp_path, "depth", [("venue", "v")], "RUN")
     archive.close()
     assert not list(tmp_path.rglob("*"))
+
+
+def test_unfinished_files_lists_part_files_left_by_a_kill(tmp_path):
+    archive = storage.RawArchive(tmp_path, "v", "RUN")
+    archive.write(raw_record(T0))  # never closed
+    assert [p.name for p in storage.unfinished_files(tmp_path)] == ["part-16-RUN.jsonl.zst.part"]
+    assert storage.unfinished_files(tmp_path / "missing") == []

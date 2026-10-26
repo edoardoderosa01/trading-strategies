@@ -18,7 +18,7 @@ rebuild the book): it is recorded with a "crossed_feed" status row instead of st
 """
 
 import logging
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from market_data_collector.core import Record, Request, Sink
@@ -71,6 +71,7 @@ class HyperliquidCore:
         self._coins = {name: _Coin(name) for name in coins}
         self._epoch = 0
         self.counts: dict[tuple[str, str], int] = Counter()
+        self.latency_ms: dict[str, list[int]] = defaultdict(list)
 
     # --- records ---
 
@@ -118,6 +119,10 @@ class HyperliquidCore:
             raise MessageParseError(f"message for unsubscribed coin {name!r}")
         self.counts[(coin.name, kind)] += 1
         recv_ts_ns, recv_mono_ns = record["recv_ts_ns"], record["recv_mono_ns"]
+        last = data[-1] if isinstance(data, list) and data else data  # trades: a list
+        exch_ms = last.get("time") if isinstance(last, dict) else None
+        if isinstance(exch_ms, int):
+            self.latency_ms[kind].append(recv_ts_ns // 1_000_000 - exch_ms)
         if kind == "trades" and coin.skip_trades:
             coin.skip_trades = False  # backfill of past trades: raw archive only
             return []

@@ -14,6 +14,7 @@ import pytest
 
 from market_data_collector import main as m
 from market_data_collector.core import Request, make_record
+from market_data_collector.metrics import Heartbeat
 from market_data_collector.orderbook import CrossedBookError
 from market_data_collector.recorder import WriterError
 from market_data_collector.rest_client import SnapshotError
@@ -158,7 +159,8 @@ def test_rest_failures_are_retried_inside_the_attempt(monkeypatch, tmp_path):
 
     asyncio.run(m.main(symbols=["BTCUSDT"], kinds=["depth"], data_dir=tmp_path, n_records=1))
 
-    assert sleeps[:2] == [2, 4]  # backoff between the failed calls
+    backoffs = [s for s in sleeps if s not in (m.HEARTBEAT_EVERY_S, m.CHECK_EVERY_S)]
+    assert backoffs[:2] == [2, 4]  # backoff between the failed calls (not the timers)
     assert [r["kind"] for r in archived(tmp_path)][2] == "instrument"
 
 
@@ -176,6 +178,7 @@ class FakeCore:
         self.records = []
         self.live = False
         self.counts = {}
+        self.latency_ms = {}
 
     def on_record(self, record):
         self.records.append(record["kind"])
@@ -198,7 +201,7 @@ def supervise(monkeypatch, tmp_path, script):
     adapter.new_core = lambda symbols, sink: core
     use(monkeypatch, adapter)
 
-    async def fake_run_connections(adapter, core_, recorder, symbols, kinds, n_records, check):
+    async def fake_run_connections(adapter, core_, recorder, options):
         went_live, error = script.pop(0)
         core.live = went_live
         raise error
@@ -238,7 +241,7 @@ def test_fatal_errors_are_not_retried(monkeypatch, tmp_path, error):
 def test_sigterm_closes_files_and_archives_the_shutdown(monkeypatch, tmp_path):
     use(monkeypatch, FakeAdapter())
 
-    async def until_signal(adapter, core, recorder, symbols, kinds, n_records, check):
+    async def until_signal(adapter, core, recorder, options):
         os.kill(os.getpid(), signal.SIGTERM)  # what systemd sends on stop
         await asyncio.Event().wait()  # would run forever without the signal
 
@@ -283,12 +286,31 @@ def test_cli_defaults_and_lists():
     assert args.streams is None
 
 
-def test_heartbeat_reports_rates_per_stream():
+def test_heartbeat_reports_rates_latency_and_disk(tmp_path):
     core = FakeCore()
     core.counts = {("BTCUSDT", "depth"): 0}
-    heartbeat = m.Heartbeat(core)
+    core.latency_ms = {"depth": [5, 7, 9]}
+    heartbeat = Heartbeat(core, tmp_path)
     core.counts = {("BTCUSDT", "depth"): 600}
     heartbeat._last_mono -= 60
-    (line,) = heartbeat.lines(queue_size=3, writer_queue=4)
-    assert "BTCUSDT depth 10.0/s" in line
-    assert "queue 3, writer queue 4" in line
+    lines = asyncio.run(heartbeat.lines(queue_size=3, writer_queue=4))
+    assert "BTCUSDT depth 10.0/s" in lines[0]
+    assert "queue 3, writer queue 4" in lines[0]
+    assert "depth 7/9/9" in lines[1]
+    assert lines[2].startswith("disk free")
+    assert core.latency_ms == {}  # samples are consumed
+
+
+def test_disk_monitor_reports_rate_and_warns(tmp_path, monkeypatch, caplog):
+    from market_data_collector import metrics
+
+    usages = iter([(100, 90, 10), (100, 94, 6)])  # total, used, free (bytes)
+    monkeypatch.setattr(
+        metrics.shutil, "disk_usage", lambda path: metrics.shutil._ntuple_diskusage(*next(usages))
+    )
+    disk = metrics.DiskMonitor(tmp_path)
+    disk.check()
+    disk._last = (disk._last[0] - 2, disk._last[1])  # pretend 2 s passed
+    text = disk.check()
+    assert "free 0.0 GB (6.0 %)" in text
+    assert "Disk filling up" in caplog.text

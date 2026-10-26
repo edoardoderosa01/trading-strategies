@@ -84,6 +84,9 @@ class VenueCore(Protocol):
     """Synchronous decision logic of one venue (see module docstring)."""
 
     counts: dict[tuple[str, str], int]  # (symbol, stream kind) -> messages handled
+    # stream kind -> recv - exch samples (ms) since the runner last cleared them. Diagnostics
+    # only: never read by the core itself, so it cannot change what gets recorded.
+    latency_ms: dict[str, list[int]]
 
     def on_record(self, record: Record) -> list[Request]:
         """

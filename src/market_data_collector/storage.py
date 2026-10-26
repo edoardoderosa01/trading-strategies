@@ -633,6 +633,15 @@ class Tables:
 # --- reading ---
 
 
+def unfinished_files(root: Path) -> list[Path]:
+    """
+    .part files under root: left by a run that was killed (crash, power loss, SIGKILL).
+    Raw ones are readable up to their last flush; parquet ones have no footer and must be
+    rebuilt with replay. Call it before a new run starts writing.
+    """
+    return sorted(root.rglob("*.part")) if root.exists() else []
+
+
 def raw_files(root: Path, venue: str) -> list[Path]:
     """
     All raw files of one venue, finished and unfinished (.part), in time order:

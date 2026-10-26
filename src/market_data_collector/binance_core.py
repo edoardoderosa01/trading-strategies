@@ -18,7 +18,7 @@ instrument (prices must be converted to ticks), even while its depth book resync
 """
 
 import logging
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 
 from market_data_collector.binance import (
@@ -70,6 +70,7 @@ class BinanceCore:
         self._symbols = {name: _Symbol(name) for name in symbols}
         self._epoch = 0
         self.counts: dict[tuple[str, str], int] = Counter()
+        self.latency_ms: dict[str, list[int]] = defaultdict(list)
 
     # --- records ---
 
@@ -158,6 +159,8 @@ class BinanceCore:
             raise MessageParseError(f"message for unsubscribed symbol {symbol!r}")
         self.counts[(symbol, kind)] += 1
         recv_ts_ns, recv_mono_ns = record["recv_ts_ns"], record["recv_mono_ns"]
+        if isinstance(data.get("E"), int):
+            self.latency_ms[kind].append(recv_ts_ns // 1_000_000 - data["E"])
         instrument = sym.instrument
         try:
             if kind == "funding":

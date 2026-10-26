@@ -1,0 +1,34 @@
+# One collector per venue: systemctl enable --now market-data-collector@binance_usdm
+#                          systemctl enable --now market-data-collector@hyperliquid
+# Logs: journalctl -u market-data-collector@binance_usdm -f   (and /opt/market-data-collector/logs)
+
+[Unit]
+Description=Market data collector (%i)
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target chrony.service
+# Never stop restarting, however often it fails (Restart= below).
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=collector
+Group=collector
+WorkingDirectory=/opt/market-data-collector
+ExecStart=/opt/market-data-collector/.venv/bin/market-data-collector --venue %i --data-dir /srv/market-data
+# SIGTERM: the collector drains its writer queue and publishes every open file, then exits 0.
+KillSignal=SIGTERM
+# Longer than the recorder's CLOSE_TIMEOUT_S (120 s), so systemd never SIGKILLs a clean stop.
+TimeoutStopSec=150
+# A crash or a fatal error (exit != 0) restarts it; never give up.
+Restart=always
+RestartSec=10
+
+# Hardening: the service can only write its data and log directories.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/market-data /opt/market-data-collector/logs
+
+[Install]
+WantedBy=multi-user.target
