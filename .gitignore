@@ -19,3 +19,8 @@ notebooks/
 # Logs
 logs/
 *.log
+
+# Private working files (local only)
+CLAUDE.md
+.claude/
+setup_monorepo.md*
