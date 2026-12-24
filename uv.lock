@@ -13,6 +13,24 @@ resolution-markers = [
     "python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
+[manifest]
+members = [
+    "market-data-collector",
+]
+
+[manifest.dependency-groups]
+dev = [
+    { name = "hypothesis", specifier = ">=6.170.11" },
+    { name = "mypy", specifier = ">=2.4.0" },
+    { name = "pre-commit", specifier = ">=4.7.0" },
+    { name = "pytest", specifier = ">=9.1.1" },
+    { name = "ruff", specifier = ">=0.17.1" },
+]
+notebook = [
+    { name = "ipykernel", specifier = ">=7.4.0" },
+    { name = "matplotlib", specifier = ">=3.11.2" },
+]
+
 [[package]]
 name = "appnope"
 version = "1.0.0"
@@ -965,7 +983,7 @@ wheels = [
 [[package]]
 name = "market-data-collector"
 version = "0.1.0"
-source = { editable = "." }
+source = { editable = "marketdata" }
 dependencies = [
     { name = "pandas" },
     { name = "pyarrow" },
@@ -973,19 +991,6 @@ dependencies = [
     { name = "sortedcontainers" },
     { name = "websockets" },
     { name = "zstandard" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "hypothesis" },
-    { name = "mypy" },
-    { name = "pre-commit" },
-    { name = "pytest" },
-    { name = "ruff" },
-]
-notebook = [
-    { name = "ipykernel" },
-    { name = "matplotlib" },
 ]
 
 [package.metadata]
@@ -996,19 +1001,6 @@ requires-dist = [
     { name = "sortedcontainers", specifier = ">=2.4.0" },
     { name = "websockets", specifier = ">=17.1" },
     { name = "zstandard", specifier = ">=0.25.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "hypothesis", specifier = ">=6.170.11" },
-    { name = "mypy", specifier = ">=2.4.0" },
-    { name = "pre-commit", specifier = ">=4.7.0" },
-    { name = "pytest", specifier = ">=9.1.1" },
-    { name = "ruff", specifier = ">=0.17.1" },
-]
-notebook = [
-    { name = "ipykernel", specifier = ">=7.4.0" },
-    { name = "matplotlib", specifier = ">=3.11.2" },
 ]
 
 [[package]]

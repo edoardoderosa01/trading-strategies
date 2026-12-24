@@ -1,0 +1,22 @@
+[project]
+name = "market-data-collector"
+version = "0.1.0"
+description = "24/7 L2 order book collector for Binance USDⓈ-M and Hyperliquid perps"
+requires-python = ">=3.12"
+dependencies = [
+    "pandas>=3.0.6",
+    "pyarrow>=25.0.1",
+    "requests>=2.34.2",
+    "sortedcontainers>=2.4.0",
+    "websockets>=17.1",
+    "zstandard>=0.25.0",
+]
+
+[project.scripts]
+market-data-collector = "market_data_collector.main:run"
+market-data-replay = "market_data_collector.replay:cli"
+market-data-validate = "market_data_collector.validate:cli"
+
+[build-system]
+requires = ["uv_build>=0.12.15,<0.13.0"]
+build-backend = "uv_build"

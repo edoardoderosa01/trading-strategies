@@ -1,26 +1,5 @@
-[project]
-name = "market-data-collector"
-version = "0.1.0"
-description = "24/7 L2 order book collector for Binance USDⓈ-M and Hyperliquid perps"
-readme = "README.md"
-requires-python = ">=3.12"
-dependencies = [
-    "pandas>=3.0.6",
-    "pyarrow>=25.0.1",
-    "requests>=2.34.2",
-    "sortedcontainers>=2.4.0",
-    "websockets>=17.1",
-    "zstandard>=0.25.0",
-]
-
-[project.scripts]
-market-data-collector = "market_data_collector.main:run"
-market-data-replay = "market_data_collector.replay:cli"
-market-data-validate = "market_data_collector.validate:cli"
-
-[build-system]
-requires = ["uv_build>=0.12.15,<0.13.0"]
-build-backend = "uv_build"
+[tool.uv.workspace]
+members = ["marketdata"]
 
 [dependency-groups]
 dev = [
@@ -41,7 +20,7 @@ default-groups = ["dev", "notebook"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["src", "test"]
+src = ["marketdata/src", "marketdata/test"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "FURB", "ASYNC", "BLE", "T20"]
@@ -52,9 +31,12 @@ select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "FURB", "ASYNC", "BLE", "
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["src"]
+files = ["marketdata/src"]
 
 [[tool.mypy.overrides]]
 # Libraries without type information: treated as Any at the boundary.
 module = ["sortedcontainers", "zstandard", "pyarrow", "pyarrow.*", "pandas", "pandas.*"]
 ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["marketdata/test"]

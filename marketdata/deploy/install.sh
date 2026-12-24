@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the collector on a fresh Ubuntu LTS server (run as root, review it first).
 #
-#   sudo REPO_URL=https://github.com/<you>/market-data-collector.git bash deploy/install.sh
+#   sudo REPO_URL=https://github.com/<you>/trading-strategies.git bash marketdata/deploy/install.sh
 #
 # Idempotent: rerunning it updates the code and the units. What it does:
 #   1. chrony (clock discipline: receive timestamps are only as good as the clock), git, uv
@@ -41,9 +41,9 @@ chown -R collector:collector "$APP_DIR" "$DATA_DIR"
 sudo -u collector env UV_CACHE_DIR="$APP_DIR/.uv-cache" \
     uv sync --project "$APP_DIR" --frozen --no-dev --no-group notebook
 
-install -m 0644 "$APP_DIR"/deploy/market-data-collector@.service /etc/systemd/system/
-install -m 0644 "$APP_DIR"/deploy/market-data-validate@.service /etc/systemd/system/
-install -m 0644 "$APP_DIR"/deploy/market-data-validate@.timer /etc/systemd/system/
+install -m 0644 "$APP_DIR"/marketdata/deploy/market-data-collector@.service /etc/systemd/system/
+install -m 0644 "$APP_DIR"/marketdata/deploy/market-data-validate@.service /etc/systemd/system/
+install -m 0644 "$APP_DIR"/marketdata/deploy/market-data-validate@.timer /etc/systemd/system/
 systemctl daemon-reload
 for venue in "${VENUES[@]}"; do
     systemctl enable --now "market-data-collector@$venue"
