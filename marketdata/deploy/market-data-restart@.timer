@@ -1,0 +1,17 @@
+# systemctl enable --now market-data-restart@binance_usdm.timer
+#
+# Why: replay starts from the beginning of a run. A run that starts at 23:50 UTC makes the next
+# UTC day rebuildable with ten minutes of lead-in, and bounds the collector's memory.
+# Cost: a gap of a few seconds a day, marked in the status table. 23:50 avoids the funding
+# times, which are on the hour.
+
+[Unit]
+Description=Daily planned restart of the market data collector (%i)
+
+[Timer]
+OnCalendar=*-*-* 23:50:00 UTC
+AccuracySec=1s
+# Not Persistent: after a reboot the collector has just started anyway.
+
+[Install]
+WantedBy=timers.target

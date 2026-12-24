@@ -175,7 +175,7 @@ def test_decode_json_rejects_invalid_or_non_object(text):
         decode_json(text)
 
 
-# --- streams added in slice 6 (payloads captured live 2026-10-26) ---
+# --- streams (payloads captured live 2026-10-26) ---
 
 BOOK_TICKER = {
     "e": "bookTicker",
@@ -262,6 +262,12 @@ def test_agg_trade_buyer_taker_is_plus_one():
         8206300846,
         8206300852,
     )
+
+
+def test_agg_trade_keeps_the_quantity_without_rpi_fills():
+    assert parse_agg_trade({**AGG_TRADE, "nq": "0.050"}, BTC, 1, 2).qty_ex_rpi_steps == 50
+    without = {k: value for k, value in AGG_TRADE.items() if k != "nq"}
+    assert parse_agg_trade(without, BTC, 1, 2).qty_ex_rpi_steps is None  # unknown, not zero
 
 
 def test_agg_trade_seller_taker_is_minus_one():

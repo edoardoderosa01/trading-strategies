@@ -208,6 +208,25 @@ def test_time_gap_writes_stale_status_but_keeps_the_book():
     assert len(sink.of("depth_delta")) == 1
 
 
+def test_normal_top20_pace_is_not_stale():
+    core, sink = started()
+    core.on_record(book_msg([lvl("100.0", "1")], [], 1_000))
+    core.on_record(book_msg([lvl("100.0", "2")], [], 1_000 + 18_600))  # measured 2026-12-24
+    assert "stale" not in [s.state for (s,) in sink.of("status")]
+
+
+def test_repeated_snapshot_writes_nothing_and_a_late_one_is_kept_as_received():
+    # No sequence numbers: a duplicate changes nothing, and the book is always the last
+    # snapshot received, even if its exchange time is older.
+    core, sink = started()
+    core.on_record(book_msg([lvl("100.0", "1")], [], 2_000))
+    core.on_record(book_msg([lvl("100.0", "1")], [], 2_000))
+    assert sink.of("depth_delta") == []
+    core.on_record(book_msg([lvl("100.0", "7")], [], 1_000))
+    ((delta, _, _),) = sink.of("depth_delta")
+    assert delta.bids == ((1000, 700000),)
+
+
 def test_first_snapshot_of_a_new_hour_is_written_whole():
     core, sink = started()
     core.on_record(book_msg([lvl("100.0", "1")], [], 1_000))

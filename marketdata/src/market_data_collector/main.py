@@ -295,7 +295,9 @@ async def main(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Collect L2 books, trades and funding.")
     parser.add_argument("--venue", choices=sorted(ADAPTERS), default="binance_usdm")
-    parser.add_argument("--symbols", help="comma-separated, venue-native (default: BTC, ETH)")
+    parser.add_argument(
+        "--symbols", help="comma-separated, venue-native (default: BTC, ETH, SOL, HYPE)"
+    )
     parser.add_argument("--streams", help="comma-separated subset of depth,bbo,trades,funding")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument(

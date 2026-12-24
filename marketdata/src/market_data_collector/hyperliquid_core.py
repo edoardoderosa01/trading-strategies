@@ -41,8 +41,9 @@ logger = logging.getLogger(__name__)
 
 VENUE = "hyperliquid"
 BOOKS = tuple(BOOK_OF_CONNECTION.values())  # ("top20", "top5")
-# ~3x the measured median push interval (top20 ~5.4 s, top5 ~0.54 s; 2026-10-26).
-STALE_AFTER_MS = {"top20": 15_000, "top5": 2_000}
+# ~3x the measured median push interval (top20 ~18.4 s, top5 ~0.53 s; 2026-12-24). The top20
+# feed was at ~5.4 s on 2026-10-26: measure again when "stale" rows become frequent.
+STALE_AFTER_MS = {"top20": 55_000, "top5": 2_000}
 
 SYMBOL_ERRORS = (MessageParseError, InstrumentError)
 

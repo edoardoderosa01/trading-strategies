@@ -3,7 +3,7 @@ Translate Hyperliquid perp messages into the internal types.
 
 This is the module that knows Hyperliquid's formats: subscriptions, the info "meta"
 response, and the l2Book, bbo, trades and activeAssetCtx channels. Formats verified against
-the docs and live payloads on 2026-10-26 (spec section 4.2).
+the docs and live payloads on 2026-10-26.
 """
 
 import json

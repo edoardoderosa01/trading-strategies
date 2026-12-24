@@ -43,7 +43,7 @@ data/raw/ ──> replay ──> same venue core ──> the same tables again
 
 1. **Everything becomes a record.** WebSocket messages, REST responses, connects and disconnects pass through one queue, in one order.
 2. **Raw first.** Each record is handed to the raw archive before any decision is made from it.
-3. **The venue core only sees records.** It has no clock, no network and no randomness, so the same records always give the same decisions. Replay relies on this: after fixing a parser bug, the tables can be rebuilt from raw.
+3. **The venue core only sees records.** It has no clock, no network and no randomness, so the same records always give the same decisions. Replay relies on this: after fixing a parser bug, the tables can be rebuilt from raw. Replay works by run (one collector process), and a planned restart at 23:50 UTC keeps runs short enough to rebuild a single day.
 4. **Writing happens in a separate thread.** Compression and disk writes would otherwise delay reading messages and distort receive times.
 
 ## Failures
@@ -54,6 +54,7 @@ data/raw/ ──> replay ──> same venue core ──> the same tables again
 | Connection lost, silent, or queue full | Every book is marked down; reconnect with increasing delays |
 | Crossed Binance book, or writing fails | The process stops with an error; on a server, systemd restarts it |
 | Process killed | Up to about 60 s of raw data can be lost; unfinished tables are rebuilt with replay |
+| Nothing recorded, or one stream silent all day | The daily report fails |
 
 ## Adding a venue
 

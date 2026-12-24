@@ -52,6 +52,28 @@ def test_book_frames_sample_as_of_receive_time(root):
     assert at[10]["spread"] == pytest.approx(0.5)
 
 
+def test_a_tick_size_change_inside_the_window_keeps_every_price_right(tmp_path):
+    finer = Instrument("BTCUSDT", Decimal("0.01"), Decimal("0.0001"))
+    tables = Tables(tmp_path, "binance_usdm", "RUN")
+    before = BookSnapshot("BTCUSDT", 10, T0 + S, ((1000, 1000),), ((1001, 500),))
+    tables.depth_snapshot(before, BTC, "full")
+    tables.trade(Trade("BTCUSDT", 1, 0, T0 + S, 0, 1000, 250, 1), BTC)
+    tables.status(Status("BTCUSDT", "full", T0 + 3 * S, "down", "InstrumentError"))
+    after = BookSnapshot("BTCUSDT", 20, T0 + 4 * S, ((10003, 20000),), ((10005, 5000),))
+    tables.depth_snapshot(after, finer, "full")
+    tables.trade(Trade("BTCUSDT", 2, 0, T0 + 5 * S, 0, 10003, 2500, 1), finer)
+    tables.close()
+
+    book = r.book_frames(tmp_path, "binance_usdm", "BTCUSDT", "full", T0, T0 + 6 * S, "1s", 1)
+    columns = ["bid_px_1", "bid_qty_1", "ask_px_1"]
+    assert book[columns].iloc[2].tolist() == pytest.approx([100.0, 1.0, 100.1])
+    assert math.isnan(book["mid"].iloc[3])
+    assert book[columns].iloc[5].tolist() == pytest.approx([100.03, 2.0, 100.05])
+    trades = r.trades(tmp_path, "binance_usdm", "BTCUSDT", T0, T0 + 6 * S)
+    assert trades["price"].tolist() == pytest.approx([100.0, 100.03])
+    assert trades["qty"].tolist() == pytest.approx([0.25, 0.25])
+
+
 def test_trades_and_bbo_have_float_prices_and_receive_time(root):
     trades = r.trades(root, "binance_usdm", "BTCUSDT", T0, T0 + 10 * S)
     assert trades[["price", "qty", "signed_qty"]].iloc[0].tolist() == pytest.approx(

@@ -233,3 +233,31 @@ def test_checkpoint_written_when_the_hour_changes():
     assert len(snapshots) == 2
     assert snapshots[1].last_update_id == 11  # the book as it was before the new event
     assert snapshots[1].recv_ts_ns == T0 + NS_PER_HOUR
+
+
+CHAIN = [(12 + 2 * i, 13 + 2 * i, 11 + 2 * i) for i in range(5)]  # (U, u, pu) after u=11
+
+
+def damaged_chains():
+    for i in range(len(CHAIN)):
+        yield "dropped", i, CHAIN[:i] + CHAIN[i + 1 :]
+        yield "duplicated", i, CHAIN[: i + 1] + CHAIN[i:]
+        if i + 1 < len(CHAIN):
+            yield "reordered", i, [*CHAIN[:i], CHAIN[i + 1], CHAIN[i], *CHAIN[i + 2 :]]
+
+
+@pytest.mark.parametrize(("damage", "at", "chain"), list(damaged_chains()))
+def test_damaged_stream_never_reaches_a_live_book(damage, at, chain):
+    """Only an unbroken prefix of the true chain is recorded, then the book goes down."""
+    core, sink, requests = start()
+    go_live(core, "BTCUSDT", requests)
+    resyncs = [r for ids in chain for r in core.on_record(depth("BTCUSDT", *ids))]
+
+    recorded = [args[0].final_update_id for args in sink.of("depth_update")]
+    intact = at + 1 if damage == "duplicated" else at
+    assert recorded == [11, *(final for _, final, _ in CHAIN[:intact])]
+    if damage == "dropped" and at == len(CHAIN) - 1:
+        assert core.live_books() == [("BTCUSDT", "full")]  # nothing after it can reveal it yet
+    else:
+        assert core.live_books() == []
+        assert [r.kind for r in resyncs] == ["instrument"]

@@ -49,7 +49,7 @@ class BinanceAdapter:
     """Binance USDⓈ-M futures: combined streams on /public and /market, REST depth snapshots."""
 
     name: str = "binance_usdm"
-    default_symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT")
+    default_symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "HYPEUSDT")
     stream_kinds: tuple[str, ...] = tuple(binance.STREAMS)
 
     def connections(self, symbols: list[str], kinds: list[str]) -> list[Connection]:
@@ -77,7 +77,7 @@ class HyperliquidAdapter:
     """
 
     name: str = "hyperliquid"
-    default_symbols: tuple[str, ...] = ("BTC", "ETH")
+    default_symbols: tuple[str, ...] = ("BTC", "ETH", "SOL", "HYPE")
     stream_kinds: tuple[str, ...] = ("depth", "bbo", "trades", "funding")
 
     def connections(self, symbols: list[str], kinds: list[str]) -> list[Connection]:

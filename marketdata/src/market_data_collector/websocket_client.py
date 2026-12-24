@@ -20,6 +20,11 @@ import websockets
 
 from market_data_collector.core import make_record
 
+# Max wait for the server's reply when closing. Until the close ends, no "disconnect" record is
+# written and the book still counts as live without receiving anything. Binance does not reply:
+# the library's default of 10 s was wasted at every reconnect (measured 2026-12-24).
+CLOSE_TIMEOUT_S = 1.0
+
 
 class StreamError(Exception):
     """WebSocket stream stopped delivering data, resync needed"""
@@ -52,7 +57,7 @@ async def read_connection(
     "data": text}. Never blocks on a full queue: dropping a message would silently corrupt
     a book, so it raises QueueOverflowError and the runner reconnects.
     """
-    async with websockets.connect(url) as ws:
+    async with websockets.connect(url, close_timeout=CLOSE_TIMEOUT_S) as ws:
         for message in subscribe:
             await ws.send(message)
         last_message = next_keepalive = time.monotonic()

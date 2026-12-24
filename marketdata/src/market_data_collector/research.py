@@ -14,9 +14,10 @@ Prices here are floats in exchange units (price_ticks * tick_size). That is fine
 analysis outputs; the stored data stays integer, and anything that needs exact equality
 (book keys, matching levels) must use the tick columns.
 
-Book reconstruction cost: O(rows) Python work over the depth rows read (about a minute per
-symbol-day of Binance diff depth), plus O(levels) per grid point. Read only the hours you
-need: every hourly file starts with a checkpoint, so start can be any time.
+Book reconstruction cost: O(rows) Python work and memory over the depth rows read, plus
+O(levels) per grid point. Binance BTC has ~4 million depth rows an hour (measured on a quiet
+evening, 2026-12-24), so read a few hours at a time, never a whole day. Every hourly file
+starts with a checkpoint, so start can be any time.
 """
 
 from collections.abc import Iterator
@@ -82,11 +83,21 @@ def scan(
     return dataset.to_table(filter=expr, columns=columns).to_pandas()
 
 
+def _units(grid: pd.Series) -> np.ndarray:
+    """
+    Tick or step size of each row as a float. Each distinct size is converted once: a whole
+    file usually has one. O(rows), vectorised.
+    """
+    codes, sizes = pd.factorize(grid)
+    units: np.ndarray = np.array([float(Decimal(size)) for size in sizes])[codes]
+    return units
+
+
 def _with_prices(frame: pd.DataFrame, pairs: dict[str, str], grid: str) -> pd.DataFrame:
     """Add float price/qty columns from tick/step columns (grid may differ per row)."""
     if frame.empty:
         return frame
-    unit = frame[grid].map(lambda s: float(Decimal(s)))
+    unit = _units(frame[grid])
     for out, ticks in pairs.items():
         frame[out] = frame[ticks] * unit
     return frame
@@ -131,21 +142,36 @@ def funding(
     return frame
 
 
-Message = tuple[int, bool, np.ndarray, np.ndarray, np.ndarray]
+# Depth has 17 columns; rebuilding a book needs these. The rest would only fill memory.
+BOOK_COLUMNS = [
+    "recv_ts_ns",
+    "final_update_id",
+    "side",
+    "price_ticks",
+    "qty_steps",
+    "is_snapshot",
+    "tick_size",
+    "step_size",
+]
+
+Message = tuple[int, bool, float, float, np.ndarray, np.ndarray, np.ndarray]
 
 
 def _messages(depth: pd.DataFrame) -> Iterator[Message]:
-    """Group consecutive depth rows into messages: (recv_ts_ns, is_snapshot, side, px, qty)."""
+    """Group consecutive depth rows into messages: (recv_ts_ns, is_snapshot, tick, step,
+    side, px, qty)."""
     ts = depth["recv_ts_ns"].to_numpy()
     snap = depth["is_snapshot"].to_numpy()
     final = depth["final_update_id"].fillna(-1).to_numpy()
+    tick, step = _units(depth["tick_size"]), _units(depth["step_size"])
     side, px, qty = (depth[c].to_numpy() for c in ("side", "price_ticks", "qty_steps"))
     change = np.flatnonzero(
         (ts[1:] != ts[:-1]) | (snap[1:] != snap[:-1]) | (final[1:] != final[:-1])
     )
     bounds = [0, *(change + 1).tolist(), len(ts)]
     for lo, hi in pairwise(bounds):
-        yield int(ts[lo]), bool(snap[lo]), side[lo:hi], px[lo:hi], qty[lo:hi]
+        grid = float(tick[lo]), float(step[lo])
+        yield int(ts[lo]), bool(snap[lo]), *grid, side[lo:hi], px[lo:hi], qty[lo:hi]
 
 
 def book_frames(
@@ -166,7 +192,7 @@ def book_frames(
     """
     start_ns, end_ns = to_ns(start), to_ns(end)
     hour_start = start_ns // NS_PER_HOUR * NS_PER_HOUR  # files start with a checkpoint
-    depth = scan(root, "depth", venue, symbol, hour_start, end_ns, book=book)
+    depth = scan(root, "depth", venue, symbol, hour_start, end_ns, book, BOOK_COLUMNS)
     status = scan(root, "status", venue, symbol, hour_start - 2 * NS_PER_HOUR, end_ns)
     if not status.empty:
         status = status[status["book"] == book]
@@ -177,8 +203,6 @@ def book_frames(
     out = np.full((len(grid_ns), 4 * levels), np.nan)
     if depth.empty:
         return _frame(grid, out, levels)
-    tick = float(Decimal(depth["tick_size"].iloc[-1]))
-    step = float(Decimal(depth["step_size"].iloc[-1]))
 
     # Times at which the book stops being valid (down) until its next snapshot block.
     downs = np.array([], dtype=np.int64)
@@ -186,6 +210,9 @@ def book_frames(
         downs = np.sort(status.loc[status["state"] == "down", "recv_ts_ns"].to_numpy())
     bids: SortedDict = SortedDict()
     asks: SortedDict = SortedDict()
+    # The grid of the levels held now. The exchange can change it: the book then goes down and
+    # restarts from a snapshot, so all levels in the book always share one grid.
+    tick = step = np.nan
     valid = False
     g = 0  # next grid index to fill
     d = 0  # next down event
@@ -198,7 +225,7 @@ def book_frames(
                 out[g] = _top(bids, asks, levels, tick, step)
             g += 1
 
-    for ts, is_snapshot, side, px, qty in _messages(depth):
+    for ts, is_snapshot, new_tick, new_step, side, px, qty in _messages(depth):
         while d < len(downs) and downs[d] <= ts:
             fill_until(int(downs[d]))
             valid = False
@@ -207,6 +234,7 @@ def book_frames(
         if is_snapshot:  # every snapshot message restates the whole book
             bids.clear()
             asks.clear()
+            tick, step = new_tick, new_step
         for s, p, q in zip(side.tolist(), px.tolist(), qty.tolist(), strict=True):
             target = bids if s == 1 else asks
             if q == 0:

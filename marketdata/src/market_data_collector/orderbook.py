@@ -9,7 +9,8 @@ Complexity, L = levels on one side (~1000 after a snapshot, can grow with diffs)
 - best_bid / best_ask / is_crossed: O(1)
 - top_n(n): O(log L + n)
 - load_snapshot: O(L log L); memory: O(L), plus O(P) for the per-price "last touched"
-  ids (P = distinct prices updated since the snapshot), used by the REST-consistency check
+  ids (P = distinct prices updated since the snapshot), used by the REST-consistency check.
+  P only grows while the book stays in sync; the daily planned restart bounds it.
 """
 
 from dataclasses import dataclass, field
@@ -33,7 +34,7 @@ class CrossedBookError(OrderBookError):
 
 class OrderBook:
     """
-    Sync rules (Binance USDⓈ-M "local order book", spec section 4.1):
+    Sync rules (Binance USDⓈ-M "local order book"):
     - after a snapshot, drop events with u < lastUpdateId;
     - the first applied event must satisfy U <= lastUpdateId <= u;
     - every later event must satisfy pu == previous u, otherwise there is a gap.
@@ -152,7 +153,7 @@ class OrderBook:
         A price whose last update has final_update_id >= the snapshot's lastUpdateId is
         excluded: that event may be only partly inside the snapshot.
         Requires self.last_update_id >= snapshot.last_update_id (the book has caught up).
-        O(n + levels in range).
+        O(m log m) for m levels in range (sorting), plus O(log L) to find them.
         """
         assert snapshot.last_update_id is not None
         cutoff = snapshot.last_update_id
@@ -212,7 +213,7 @@ def diff_snapshots(
     Levels that changed between two consecutive snapshots of a snapshot-only feed:
     (bids, asks, bid_orders, ask_orders), each side best first. A level present before and
     absent now is reported with quantity 0 and 0 orders. Applying the result to `old`
-    gives `new`. O(L) for L visible levels.
+    gives `new`. O(L log L) for L visible levels (sorting the changes; L <= 20 today).
     """
     bids, bid_orders = _side_diff(old.bids, old.bid_orders, new.bids, new.bid_orders, True)
     asks, ask_orders = _side_diff(old.asks, old.ask_orders, new.asks, new.ask_orders, False)

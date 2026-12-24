@@ -3,7 +3,7 @@ Venue-neutral event types: the internal language every module after the parser s
 
 Venue modules (binance.py, hyperliquid.py) translate raw messages into these types; the
 venue cores, the order book and the writers consume them. Field names and units match the
-parquet schemas (storage.py, spec section 6).
+parquet schemas (storage.py).
 
 Time semantics:
 - recv_ts_ns: local wall clock (UTC) when the message reached me. The only timestamp that
@@ -98,6 +98,7 @@ class Trade:
     exch_event_ts_ms: int | None = None
     first_trade_id: int | None = None  # Binance f
     last_trade_id: int | None = None  # Binance l
+    qty_ex_rpi_steps: int | None = None  # Binance nq: qty_steps without fills of RPI orders
 
 
 @dataclass(frozen=True, slots=True)

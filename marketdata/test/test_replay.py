@@ -7,14 +7,21 @@ then core.on_record), with REST responses built from the Requests the core retur
 """
 
 import json
+import signal
+import subprocess
+import sys
+from datetime import date, timedelta
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from market_data_collector import main as m
 from market_data_collector import replay
 from market_data_collector.binance_core import BinanceCore
 from market_data_collector.core import make_record
+from market_data_collector.orderbook import CrossedBookError
 from market_data_collector.recorder import Recorder
 from market_data_collector.storage import NS_PER_HOUR
 
@@ -187,3 +194,138 @@ def test_records_before_the_first_start_are_skipped():
 
     records = [make_record("connect", T0, None, "{}")]
     assert replay.replay_records(records, "binance_usdm", Collect()) == 1
+
+
+# --- one day ---
+
+DAY = date(2026, 3, 29)  # T0 is 16:00 UTC on this day
+
+
+def run_across_midnight(root, run_id="LIVE"):
+    """One run with an ETH update and a BTC trade every 30 minutes, from 16:00 to 04:00."""
+    with Recorder(root, "binance_usdm", run_id=run_id) as recorder:
+        live = Live(recorder)
+        live.control("start", json.dumps({"symbols": ["BTCUSDT", "ETHUSDT"]}))
+        live.control("connect")
+        live.rest("instrument", "BTCUSDT", info("BTCUSDT"))
+        live.rest("instrument", "ETHUSDT", info("ETHUSDT"))
+        live.depth("ETHUSDT", 1, 2, 0)
+        live.rest("snapshot", "ETHUSDT", snapshot(1, [["1999.00", "1"]], [["2001.00", "1"]]))
+        for i in range(24):
+            live.tick(NS_PER_HOUR // 2)
+            live.depth("ETHUSDT", 3 + i, 3 + i, 2 + i, bids=[["1998.00", str(1 + i)]])
+            live.ws(
+                {"e": "aggTrade", "E": 3, "a": i, "s": "BTCUSDT", "p": "100.0", "q": "0.5",
+                 "nq": "0.4", "f": i, "l": i, "T": 3, "m": True},
+                conn="market",
+            )  # fmt: skip
+        live.control("disconnect", "shutdown")
+    return root
+
+
+@pytest.mark.parametrize("day", [DAY, DAY + timedelta(days=1)])
+def test_one_day_is_rebuilt_identically_and_alone(tmp_path, day):
+    data = run_across_midnight(tmp_path / "data")
+    out = tmp_path / "out"
+    replay.replay_archive(data, out, "binance_usdm", day)
+    assert replay.compare_tables(data, out, "binance_usdm", day) == []
+    dates = {path.parent.name for path in (out / "parquet").rglob("*.parquet")}
+    assert dates == {f"date={day}"}
+
+
+def test_check_reports_differences(tmp_path):
+    data = run_across_midnight(tmp_path / "data")
+    out = tmp_path / "out"
+    replay.replay_archive(data, out, "binance_usdm", DAY)
+    trades = sorted((out / "parquet" / "trades").rglob("*.parquet"))
+    rows = pq.read_table(trades[0])
+    pq.write_table(rows.slice(1), trades[0])  # one row lost
+    trades[1].unlink()
+    problems = replay.compare_tables(data, out, "binance_usdm", DAY)
+    assert [p.split(":")[0] for p in problems] == ["live file not rebuilt", "rows differ"]
+
+
+def test_day_without_raw_data_is_a_problem_not_a_match(tmp_path):
+    data = run_across_midnight(tmp_path / "data")
+    other = DAY + timedelta(days=9)
+    replay.replay_archive(data, tmp_path / "out", "binance_usdm", other)
+    assert replay.compare_tables(data, tmp_path / "out", "binance_usdm", other)
+
+
+def test_replay_refuses_to_write_over_the_live_tables(tmp_path):
+    with pytest.raises(ValueError, match="another folder"):
+        replay.replay_archive(tmp_path, tmp_path, "binance_usdm")
+
+
+def test_a_crossed_run_is_rebuilt_as_live_and_does_not_block_the_next(tmp_path):
+    data = tmp_path / "data"
+    with Recorder(data, "binance_usdm", run_id="A") as recorder:
+        live = Live(recorder)
+        live.control("start", json.dumps({"symbols": ["BTCUSDT", "ETHUSDT"]}))
+        live.control("connect")
+        live.rest("instrument", "ETHUSDT", info("ETHUSDT"))
+        live.depth("ETHUSDT", 1, 2, 0)
+        live.rest("snapshot", "ETHUSDT", snapshot(1, [["1999.00", "1"]], [["2001.00", "1"]]))
+        with pytest.raises(CrossedBookError):
+            live.depth("ETHUSDT", 3, 3, 2, bids=[["2002.00", "1"]])
+        live.control("disconnect", "fatal CrossedBookError")  # what main.main archives
+    run_across_midnight(data, run_id="B")
+
+    replay.replay_archive(data, tmp_path / "out", "binance_usdm")
+    assert replay.compare_tables(data, tmp_path / "out", "binance_usdm") == []
+    names = {path.name for path in (tmp_path / "out").rglob("*.parquet")}
+    assert {name.split("-")[2] for name in names} == {"A.parquet", "B.parquet"}
+
+
+# --- a real kill ---
+
+WRITE_UNTIL_KILLED = """
+import json, sys, time
+from pathlib import Path
+from market_data_collector import recorder as rec
+from test_replay import Live, NS_PER_HOUR, info, snapshot
+
+rec.RAW_FLUSH_EVERY_NS = 5_000_000  # 5 ms instead of 60 s, to test many kill points
+with rec.Recorder(Path(sys.argv[1]), "binance_usdm", run_id="KILLED") as recorder:
+    live = Live(recorder)
+    live.control("start", json.dumps({"symbols": ["BTCUSDT", "ETHUSDT"]}))
+    live.control("connect")
+    live.rest("instrument", "ETHUSDT", info("ETHUSDT"))
+    live.depth("ETHUSDT", 1, 2, 0)
+    live.rest("snapshot", "ETHUSDT", snapshot(1, [["1999.00", "1"]], [["2001.00", "1"]]))
+    u = 2
+    while True:
+        live.tick(NS_PER_HOUR // 100)
+        live.depth("ETHUSDT", u + 1, u + 1, u, bids=[["1998.00", str(1 + u % 7)]])
+        u += 1
+        while recorder.queue_size() > 100:
+            time.sleep(0.0005)
+        if u == 400:
+            print("ready", flush=True)
+"""
+
+
+@pytest.mark.parametrize("extra_ms", [0, 7, 31])
+def test_sigkill_while_writing_loses_no_finished_hour(tmp_path, extra_ms):
+    data = tmp_path / "data"
+    child = subprocess.Popen(
+        [sys.executable, "-c", WRITE_UNTIL_KILLED, str(data)],
+        cwd=Path(__file__).parent,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout.readline() == "ready\n"
+        with pytest.raises(subprocess.TimeoutExpired):
+            child.wait(timeout=extra_ms / 1000)
+    finally:
+        child.kill()
+        child.wait()
+        child.stdout.close()
+    assert child.returncode == -signal.SIGKILL
+
+    finished = [pq.read_table(path) for path in data.rglob("depth/**/*.parquet")]
+    assert len(finished) >= 3 and all(t.num_rows for t in finished)  # no half-written file
+    assert list(data.rglob("*.part"))  # it really was writing
+    replay.replay_archive(data, tmp_path / "out", "binance_usdm")
+    assert replay.compare_tables(data, tmp_path / "out", "binance_usdm") == []

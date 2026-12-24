@@ -192,8 +192,8 @@ def parse_agg_trade(
     """
     Parse an aggTrade event. m = "buyer is the maker", so m=true means the taker sold
     (checked live 2026-10-26: m=true trades print at the bid). Aggregate ids a are
-    consecutive per symbol, so a jump means missed trades. The undocumented nq field is
-    left in the raw archive only.
+    consecutive per symbol, so a jump means missed trades. nq is the quantity without the
+    fills of RPI (hidden retail) orders, which the book feeds never show (docs 2026-12-24).
     """
     try:
         _check_symbol(raw, instrument)
@@ -209,6 +209,7 @@ def parse_agg_trade(
             exch_event_ts_ms=raw["E"],
             first_trade_id=raw["f"],
             last_trade_id=raw["l"],
+            qty_ex_rpi_steps=instrument.to_steps(raw["nq"]) if "nq" in raw else None,
         )
     except (KeyError, TypeError, ValueError) as e:
         raise MessageParseError(f"malformed aggTrade: {e!r}") from e

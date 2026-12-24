@@ -28,7 +28,12 @@ class FakeWebSocket:
 
 
 def run_reader(monkeypatch, fake, queue, **kwargs):
-    monkeypatch.setattr(wc.websockets, "connect", lambda url: fake)
+
+    def connect(url, close_timeout):
+        assert close_timeout <= 1  # a slow close keeps a dead book marked live
+        return fake
+
+    monkeypatch.setattr(wc.websockets, "connect", connect)
     return asyncio.run(wc.read_connection("public", "ws://fake", queue, **kwargs))
 
 

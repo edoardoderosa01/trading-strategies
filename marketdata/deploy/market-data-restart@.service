@@ -1,0 +1,9 @@
+# Planned daily restart of one collector, started by market-data-restart@.timer.
+
+[Unit]
+Description=Planned restart of the market data collector (%i)
+
+[Service]
+Type=oneshot
+# try-restart: a collector that was stopped on purpose stays stopped.
+ExecStart=/usr/bin/systemctl try-restart market-data-collector@%i.service

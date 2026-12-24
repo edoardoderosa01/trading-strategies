@@ -25,7 +25,7 @@ import json
 import logging
 import os
 from collections.abc import Iterator, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -105,6 +105,7 @@ TRADES_SCHEMA = pa.schema(
         _f("last_trade_id", pa.int64()),
         _f("price_ticks", pa.int64(), False),
         _f("qty_steps", pa.int64(), False),
+        _f("qty_ex_rpi_steps", pa.int64()),  # Binance nq; null on Hyperliquid
         _f("aggressor", pa.int8(), False),  # +1 taker bought, -1 taker sold
         *_GRID,
     ]
@@ -315,6 +316,7 @@ def trade_columns(trade: Trade, instrument: Instrument, venue: str) -> Columns:
             "last_trade_id": trade.last_trade_id,
             "price_ticks": trade.price_ticks,
             "qty_steps": trade.qty_steps,
+            "qty_ex_rpi_steps": trade.qty_ex_rpi_steps,
             "aggressor": trade.aggressor,
             **_grid(instrument),
         }
@@ -479,7 +481,7 @@ class RawArchive(_HourlyFile):
     """
     Raw archive of one venue: one JSON object per line, zstd-compressed, hourly.
     Record: {"kind", "recv_ts_ns", "recv_mono_ns", "data", ...}, where data is the payload
-    text (WebSocket text verbatim; REST JSON re-serialised compactly). Kinds: spec section 6.
+    text (WebSocket text verbatim; REST JSON re-serialised compactly). Kinds: core.py.
     """
 
     def __init__(self, root: Path, venue: str, run_id: str) -> None:
@@ -566,10 +568,14 @@ class Tables:
     All parquet tables of one venue and run: one ParquetArchive per table partition, opened
     on first use. Implements the venue cores' Sink interface synchronously: replay calls it
     directly, the live Recorder calls it from its writer thread.
+
+    first_hour (hours since the epoch, replay only): rows before it are not written, unless
+    that partition has already started, which is where a live clock stepping back puts them.
     """
 
-    def __init__(self, root: Path, venue: str, run_id: str) -> None:
+    def __init__(self, root: Path, venue: str, run_id: str, first_hour: int | None = None) -> None:
         self._root, self.venue, self._run_id = root, venue, run_id
+        self._first_hour = first_hour
         self._archives: dict[tuple[str, str, str | None], ParquetArchive] = {}
 
     def _write(
@@ -578,6 +584,8 @@ class Tables:
         key = (table, symbol, book)
         archive = self._archives.get(key)
         if archive is None:
+            if self._first_hour is not None and hour_of(recv_ts_ns) < self._first_hour:
+                return
             partitions = [("venue", self.venue), ("symbol", symbol)]
             if book is not None:
                 partitions.append(("book", book))
@@ -652,6 +660,23 @@ def raw_files(root: Path, venue: str) -> list[Path]:
         base.glob("date=*/part-*.jsonl.zst.part")
     )
     return sorted(files, key=lambda path: str(path).removesuffix(".part"))
+
+
+def raw_runs(root: Path, venue: str) -> dict[str, list[Path]]:
+    """
+    Raw files grouped by run (one collector process), in time order. A run is the unit of
+    replay: its first record is "start", and nothing in it depends on another run.
+    """
+    runs: dict[str, list[Path]] = {}
+    for path in raw_files(root, venue):
+        run_id = path.name.removesuffix(".part").removesuffix(".jsonl.zst").split("-", 2)[2]
+        runs.setdefault(run_id, []).append(path)
+    return runs
+
+
+def file_date(path: Path) -> date:
+    """UTC date of an hourly file, from its date=YYYY-MM-DD directory."""
+    return date.fromisoformat(path.parent.name.removeprefix("date="))
 
 
 def read_raw(path: Path) -> Iterator[dict[str, Any]]:

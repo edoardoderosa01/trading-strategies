@@ -7,8 +7,10 @@
 #   1. chrony (clock discipline: receive timestamps are only as good as the clock), git, uv
 #   2. a system user "collector" that owns the data and nothing else
 #   3. the code in /opt/market-data-collector, its locked dependencies (no dev tools)
-#   4. data in /srv/market-data (put this on a disk sized for ~6 GB/day, see the spec)
-#   5. one systemd service per venue + a daily validation timer per venue
+#   4. data in /srv/market-data (put this on a disk sized for at least 4 GB/day of raw
+#      data plus the tables; busy days are larger)
+#   5. per venue: one systemd service, a daily validation timer (00:30 UTC) and a planned
+#      daily restart (23:50 UTC)
 set -euo pipefail
 
 REPO_URL="${REPO_URL:?set REPO_URL to the git URL of this repository}"
@@ -44,10 +46,13 @@ sudo -u collector env UV_CACHE_DIR="$APP_DIR/.uv-cache" \
 install -m 0644 "$APP_DIR"/marketdata/deploy/market-data-collector@.service /etc/systemd/system/
 install -m 0644 "$APP_DIR"/marketdata/deploy/market-data-validate@.service /etc/systemd/system/
 install -m 0644 "$APP_DIR"/marketdata/deploy/market-data-validate@.timer /etc/systemd/system/
+install -m 0644 "$APP_DIR"/marketdata/deploy/market-data-restart@.service /etc/systemd/system/
+install -m 0644 "$APP_DIR"/marketdata/deploy/market-data-restart@.timer /etc/systemd/system/
 systemctl daemon-reload
 for venue in "${VENUES[@]}"; do
     systemctl enable --now "market-data-collector@$venue"
     systemctl enable --now "market-data-validate@$venue.timer"
+    systemctl enable --now "market-data-restart@$venue.timer"
 done
 
 chronyc tracking
